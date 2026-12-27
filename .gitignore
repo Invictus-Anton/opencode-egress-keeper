@@ -1,0 +1,6 @@
+*.conf
+*.log
+*.json
+.env
+__pycache__/
+*.bak-*
