@@ -44,9 +44,12 @@ A new WireGuard tunnel usually gives a new exit IP, which is a fresh bucket.
 ## Requirements
 
 - Windows 10/11
-- The Anton Code / arcode desktop build with the local egress bridge
+- The **Anton Code / arcode desktop build** with the local egress bridge
   (`%APPDATA%\ai.arcode.desktop.dev\opencode\bridge.json`, endpoints under
-  `/_arcodeapp/egress`). Other builds exposing the same bridge work too.
+  `/_arcodeapp/egress`). This is required: the plain official `opencode`
+  CLI/TUI does not expose that bridge or the engine files these scripts watch,
+  so it is **not supported out of the box**. Other builds exposing the same
+  bridge work too.
 - Python 3.11+ on `PATH` (the `pythonw.exe` of the same install is used)
 - One or more **Proton Free WireGuard `.conf`** profiles imported into the app's
   egress pool. The scripts never read or log WireGuard keys — they talk to the
@@ -57,8 +60,13 @@ A new WireGuard tunnel usually gives a new exit IP, which is a fresh bucket.
 
 ## Install
 
-1. Clone this repo anywhere.
-2. In an elevated-or-normal PowerShell (current user is enough):
+1. Get the files, either way:
+   - **Download ZIP:** on the GitHub page click **Code → Download ZIP**, then
+     right-click the zip → **Extract All** (keep the folder structure).
+   - **Clone:** `git clone https://github.com/Invictus-Anton/opencode-egress-keeper.git`
+2. Open PowerShell inside the extracted/cloned folder (in Explorer: click the
+   address bar, type `powershell`, press Enter), then run — normal user is
+   enough:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
