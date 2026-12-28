@@ -24,7 +24,13 @@ ENGINE_LOG = os.path.join(LOG_DIR, 'opencode-local.log')
 STATE_FILE = os.path.join(ROOT, 'lane-keeper-state.json')
 LOG_FILE = os.path.join(LOG_DIR, 'lane-keeper.log')
 CTL = 'http://127.0.0.1:25889'
-DEFAULT_PARK_S = 4020
+# Auto-probe sends a curl-UA request which the gateway may refuse as
+# 'not inside OpenCode' even on a fresh exit, parking the lane wrongly.
+# Off: when parked_until passes the lane simply becomes eligible again and
+# the real app request is the judge.
+AUTO_PROBE = True
+
+DEFAULT_PARK_S = 4860
 FRESH_CODES = (200, 400, 401, 403, 404, 422)
 
 
@@ -132,6 +138,20 @@ def on_limit_line(st):
     except Exception as e:
         log('limit seen but broker unreachable: %r' % (e,))
         return
+    # A 429 that came back through the default-route fallback is the gateway's
+    # own answer while a lane is parked (or the app is on Direct). Never park a
+    # lane for it; only a limit on the lane's own route belongs to the lane.
+    route = s.get('last_route')
+    route_at = float(s.get('last_route_at') or 0)
+    if route != 'fallback' and (time.time() - route_at) > 90:
+        # a direct/app request may have produced the line; judge by the last lane used
+        route = s.get('last_used')
+    if route == 'fallback' or route is None:
+        global _last_route_note
+        if time.time() - _last_route_note > 120:
+            _last_route_note = time.time()
+            log('limit line seen but last broker route was fallback/default; not parking any lane')
+        return
     unparked = [l for l in s.get('lanes', []) if l.get('state') != 'parked']
     if not unparked:
         global _last_parked_note
@@ -139,7 +159,7 @@ def on_limit_line(st):
             _last_parked_note = time.time()
             log('limit seen while all lanes parked (synthetic block); nothing to park')
         return
-    last = s.get('last_used')
+    last = route if any(l['id'] == route for l in unparked) else s.get('last_used')
     target = None
     for l in unparked:
         if l['id'] == last:
@@ -189,8 +209,40 @@ def probe_due_lanes():
             log('probe %s -> %s; retry in 180s' % (lid, json.dumps(r)[:160]))
 
 
+
+
+_last_ip_check = 0.0
+
+
+def watch_default_exit(st):
+    """Privado is the 'privado' lane (system default route). When the default
+    exit IP changes (maya switches Privado location) its bucket is new, so
+    unpark that lane right away."""
+    global _last_ip_check
+    now = time.time()
+    if now - _last_ip_check < 20:
+        return
+    _last_ip_check = now
+    try:
+        req = urllib.request.Request('https://api.ipify.org', headers={'User-Agent': 'curl/8.5.0'})
+        ip = urllib.request.urlopen(req, timeout=6).read().decode('utf-8', 'replace').strip()[:40]
+    except Exception:
+        return
+    prev = st.get('default_ip')
+    if prev and ip and ip != prev:
+        try:
+            api('/unpark', {'lane': 'privado'})
+            log('default exit changed %s -> %s: privado lane unparked (new bucket)' % (prev, ip))
+        except Exception as e:
+            log('privado unpark on exit change failed: %r' % (e,))
+    if ip and ip != prev:
+        st['default_ip'] = ip
+        save_state(st)
+
+
 _last_parked_note = 0.0
 _last_idle_note = 0.0
+_last_route_note = 0.0
 
 
 def main():
@@ -212,7 +264,9 @@ def main():
             now = time.time()
             if now - last_probe_scan >= 15 and broker_up():
                 last_probe_scan = now
-                probe_due_lanes()
+                if AUTO_PROBE:
+                    probe_due_lanes()
+            watch_default_exit(st)
         except Exception as e:
             log('loop error %r' % (e,))
         time.sleep(3)

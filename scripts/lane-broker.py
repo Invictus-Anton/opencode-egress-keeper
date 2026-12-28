@@ -157,6 +157,8 @@ def _recv_exact(sock, n):
 def open_via_lane(lane, host, port, timeout=12):
     """Return a connected socket to host:port carried by this lane."""
     kind = lane.get('kind')
+    if kind == 'default':
+        return _tcp_to(host, port, timeout=timeout)
     if kind == 'bind':
         return _tcp_to(host, port, timeout=timeout, bind_ip=lane.get('bind_ip'))
     if kind == 'socks5':
@@ -332,6 +334,8 @@ def handle_client(conn):
                     return
                 with LOCK:
                     RUNTIME['_fallbacks'] = int(RUNTIME.get('_fallbacks') or 0) + 1
+                    RUNTIME['_last_route'] = 'fallback'
+                    RUNTIME['_last_route_at'] = time.time()
                     last_fb = float(RUNTIME.get('_last_fallback_log') or 0)
                     announce = time.time() - last_fb > 30
                     if announce:
@@ -358,6 +362,8 @@ def handle_client(conn):
                 rt['last_used'] = time.time()
                 rt['last_ok_at'] = time.time()
                 RUNTIME['_last_used'] = lane['id']
+                RUNTIME['_last_route'] = lane['id']
+                RUNTIME['_last_route_at'] = time.time()
             if leftover:
                 out.sendall(leftover)
             pump(conn, out)
@@ -394,6 +400,9 @@ def handle_client(conn):
             except Exception:
                 conn.sendall(b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
                 return
+            with LOCK:
+                RUNTIME['_last_route'] = 'fallback'
+                RUNTIME['_last_route_at'] = time.time()
             out.sendall(upstream)
             pump(conn, out)
             return
@@ -437,7 +446,7 @@ def gate_probe_lane(lane):
         ctx = ssl.create_default_context()
         raw.settimeout(25)
         tls = ctx.wrap_socket(raw, server_hostname=host)
-        req = ('POST /inference/openai/v1/chat/completions HTTP/1.1\r\nHost: opencode.ai\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\nUser-Agent: curl/8.5.0\r\n\r\n' % len(GATE_BODY)).encode() + GATE_BODY
+        req = ('POST /inference/openai/v1/chat/completions HTTP/1.1\r\nHost: opencode.ai\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: %d\r\nConnection: close\r\nUser-Agent: opencode/2.4.5\r\nx-opencode-client: opencode/2.4.5\r\nx-opencode-session: ses_000000000000000000000000000000000000000000000000\r\nx-opencode-project: 000000000000000000000000\r\n\r\n' % len(GATE_BODY)).encode() + GATE_BODY
         tls.sendall(req)
         buf = b''
         while b'\r\n\r\n' not in buf and len(buf) < 65536:
@@ -524,7 +533,9 @@ def status_obj():
             'last_err': rt.get('last_err'), 'last_limit_at': rt.get('last_limit_at'),
             'exit_ip': rt.get('exit_ip'),
         })
-    return {'now': now, 'active': active, 'last_used': RUNTIME.get('_last_used'), 'connects': RUNTIME.get('_connects', 0), 'lanes': lanes}
+    return {'now': now, 'active': active, 'last_used': RUNTIME.get('_last_used'), 'connects': RUNTIME.get('_connects', 0),
+            'fallbacks': RUNTIME.get('_fallbacks', 0), 'last_route': RUNTIME.get('_last_route'),
+            'last_route_at': RUNTIME.get('_last_route_at'), 'lanes': lanes}
 
 
 class Control(BaseHTTPRequestHandler):

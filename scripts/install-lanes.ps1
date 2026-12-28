@@ -49,7 +49,10 @@ if (Test-Path -LiteralPath $lanesFile) {
 if ($writeLanes) {
     $cfg = [ordered]@{
         listen = [ordered]@{ proxy_port = 25888; control_port = 25889 }
-        lanes  = @([ordered]@{ id = 'home'; kind = 'bind'; bind_ip = $bindIp; priority = 10; enabled = $true })
+        lanes  = @(
+    [ordered]@{ id = 'home'; kind = 'bind'; bind_ip = $bindIp; priority = 10; enabled = $true },
+    [ordered]@{ id = 'privado'; kind = 'default'; priority = 20; enabled = $true }
+  )
     }
     ($cfg | ConvertTo-Json -Depth 5) | Set-Content -LiteralPath $lanesFile -Encoding UTF8
     Write-Host "wrote $lanesFile"

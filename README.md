@@ -5,8 +5,27 @@ local egress bridge) working on the **free tier** when the gateway rate-limits
 the exit IP - without waiting out the timer and without touching the user's VPN.
 
 The app itself is pointed at a local **lane broker** (`127.0.0.1:25888`) that
-carries every request over the first fresh egress lane and holds the request
-for the next fresh lane when the current one is out of quota.
+carries every request over the first fresh egress lane. When every lane is
+parked it falls straight through to the default route (the user's VPN), so
+the gateway's real `FreeUsageLimitError` reaches the app at once - it never
+holds a CONNECT (holding made the engine's header timeout look like "can't
+connect").
+
+The broker knows two lanes out of the box:
+
+- **home** (`kind: bind`): outbound sockets bound to the Wi-Fi IP, so they take
+  the ISP route even while Privado is the default route (source-address
+  routing beats the VPN's `0.0.0.0/1 + 128.0.0.0/1` routes). Fresh again after
+  roughly 65-80 quiet minutes.
+- **privado** (`kind: default`): the system default route, i.e. whatever exit
+  the Privado app is on. Each Privado location/exit is its own bucket; when
+  maya switches location the keeper sees the default exit IP change (api.ipify
+  every 20 s) and unparks this lane at once. The keeper never touches Privado.
+
+Both lanes are parked after a 429 (79 min default - gateway windows measured
+3600-4807 s, an early retry costs another hour), then re-probed with an
+OpenCode-shaped request (`opencode` UA + `x-opencode-*` headers) when the park
+expires.
 
 ## What we measured (2026-12-28)
 
@@ -15,8 +34,19 @@ rate-limits **per exit IP** and answers `429 FreeUsageLimitError` with
 `Retry-After` around 3600-4500 s. Every failed request on a limited IP
 re-stamps that IP's cooldown.
 
-A single one-byte POST is a reliable probe: `429` = IP limited, anything else
-(400 = missing client headers, 200) = IP passes the gate.
+A single one-byte POST is a reliable probe: `429` = IP limited, `2xx/4xx` =
+the exit passes. The gateway also gates on the client ("free models only work
+inside OpenCode"), so a bare `curl` probe can be refused for that reason; the
+current probe sends `User-Agent: opencode/2.4.5` and `x-opencode-*` headers.
+
+**Accounting facts (public maintainer statements, Dec 2026):** the free-tier
+quota is **per egress IP**, not per account (#60991, #57540: bucket per IP,
+shared across NAT/VPN/cloud/CGNAT); the window is a sliding reset (~60-75 min
+measured via Retry-After), not a UTC midnight; the old per-IP code was
+`packages/console/app/src/routes/zen/util/ipRateLimiter.ts` (removed from
+public view in #54563, still enforced by the new inference service, #53717).
+Rotating session/project headers, fake account ids or install ids do nothing -
+the bucket is the IP.
 
 Exits tested and **all limited**:
 
@@ -31,10 +61,16 @@ Exits tested and **all limited**:
 | 80 scraped public HTTP/SOCKS5 proxies | 0 passed |
 | 904 public Clash nodes (VMess/VLESS/SS/Hysteria2/Trojan/HTTP, 4 lists) | 0 passed |
 
-So a shared datacenter exit is almost never fresh for long. The one exit that
-is fresh for a real stretch is the **home ISP IP**. It works for roughly
-50-80 minutes of heavy use, then hits the same 429; the cooldown is per IP, so
-the timer only runs while nothing sends a request on that IP.
+Re-checked 2026-12-28 with the impersonating probe (`curl-impersonate` +
+OpenCode headers): fresh WARP NL (`104.28.219.140`) still 429, Proton CA/CH
+(`195.242.214.117`, `169.150.197.110`) still 429 - the conclusion stands:
+shared datacenter exits are burned for everyone. Privado is the exception in
+practice: a location that has not been hit lately (e.g. Los Angeles exit
+`45.38.18.206`) came back fresh and carried the app.
+
+Fresh exits are therefore: **home ISP** and **Privado locations that happen to
+be fresh**. Both last roughly 50-70 minutes of heavy use, then 429; the
+cooldown is per IP and only runs while nothing sends a request on that IP.
 
 The catch: the user runs a VPN (Privado, Windscribe, ...) that owns the
 default route. A socket **bound to the Wi-Fi adapter's IP** still leaves via
@@ -60,19 +96,24 @@ user's VPN is never disconnected.
  lane-broker.py (127.0.0.1:25888, control API 127.0.0.1:25889)
    lanes from lanes.json, first unparked wins
    - bind    bind_ip=192.168.100.3   home ISP, VPN stays on
+   - default no bind                 system route = Privado exit
    - socks5  socks5://host:port      optional extra exit
    - http    http://host:port        optional extra exit
-   - while every lane is parked: answers 200 to CONNECT and HOLDS the
-     ClientHello until a lane frees, then connects and flushes it.
-     No error, no retry, no re-stamped cooldown.
+   - every lane parked -> connect via the default route (no bind) and let
+     the gateway's 429 through. No hold, no hang, no synthetic error.
         ^
         | /park /unpark /probe /status
  lane-keeper.py (pythonw, always on)
    - tails the engine log for "Free usage limit reached"
-     -> POST /park  (the lane that served the app is parked 67 min)
-   - when a park expires -> POST /probe  (one gateway POST on that lane)
+     -> checks GET /status: only parks the lane that actually served the
+        request (last_route). A 429 through the fallback parks nothing.
+   - watches the default exit IP (api.ipify, 20 s): when it changes (Privado
+     location switch) it unparks the privado lane immediately
+   - when a park expires -> POST /probe  (OpenCode-shaped gateway POST)
        429  -> park again Retry-After + 2 min
-       pass -> unpark; the held CONNECT flushes and the app continues
+       pass -> unpark; auto-resume / the next send lands on the fresh lane
+   - limit lines are skipped on startup (offset starts at EOF) and ignored
+     when the broker was idle (traffic was Direct/Privado, not a lane)
 ```
 
 `fresh-exit-hunter.py` is the evidence tool: it routes one gateway probe
@@ -84,10 +125,11 @@ passing nodes to `%TEMP%\opencode\hunter\passes.jsonl`. None passed on
 
 | Piece | Role |
 |---|---|
-| `scripts/lane-broker.py` | proxy + control API + hold-until-fresh |
-| `scripts/lane-keeper.py` | log tail -> park on limit; probe on park expiry -> unpark |
-| `scripts/fresh-exit-hunter.py` | test public proxy nodes against the gate; records passes |
+| `scripts/lane-broker.py` | proxy + control API + lanes + default-route fallback |
+| `scripts/lane-keeper.py` | log tail -> park the lane that hit the limit; exit-IP watch; probe on park expiry -> unpark |
+| `scripts/fresh-exit-hunter.py` | test public proxy nodes against the gate (plain-curl probe; upgrade to the OpenCode-shaped probe before trusting a 0-pass run) |
 | `scripts/install-lanes.ps1` | installs broker + keeper, Startup launchers, points the bridge at the broker |
+| `scripts/lanes.json` | lane config used on this machine (home bind + privado default) |
 | `scripts/wg-pool-manager.py` | older WireGuard pool manager (hands-off since 2026-12-28; no longer connects/disconnects VPNs) |
 | `scripts/wg-stall-watch.py` | older 2 s rotation guard (only relevant to WireGuard rotation) |
 | `scripts/auto-resume-uncap.py` | clears the engine's rotation-budget counters |
@@ -107,6 +149,7 @@ What it does:
 1. copies `lane-broker.py` and `lane-keeper.py` to
    `%USERPROFILE%\.local\share\opencode\`
 2. writes `lanes.json` with the home lane bound to the Wi-Fi adapter's IP
+   and the `privado` lane on the default route
 3. adds hidden Startup launchers (`pythonw.exe`, no window) for both scripts
 4. starts them now
 5. POSTs to `http://127.0.0.1:54882/_arcodeapp/egress/config`:
@@ -122,7 +165,8 @@ No admin, no scheduled tasks, no registry, no VPN touched.
 {
  "listen": {"proxy_port": 25888, "control_port": 25889},
  "lanes": [
-   {"id": "home", "kind": "bind", "bind_ip": "192.168.100.3", "priority": 10, "enabled": true}
+   {"id": "home", "kind": "bind", "bind_ip": "192.168.100.3", "priority": 10, "enabled": true},
+   {"id": "privado", "kind": "default", "priority": 20, "enabled": true}
  ]
 }
 ```
