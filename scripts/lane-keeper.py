@@ -73,19 +73,18 @@ def broker_up():
 
 
 def read_new_lines(st):
-    """Return list of new complete lines since st['offset']."""
+    """Return new complete lines since st['offset']. A rotated/truncated log,
+    or a first run, jumps to the end: history is never replayed (replaying an
+    old limit line would park a perfectly fresh lane)."""
     try:
         size = os.path.getsize(ENGINE_LOG)
     except Exception:
         return []
     off = int(st.get('offset') or 0)
-    if off <= 0 and 'offset' not in st:
-        # first run: start at end so old history is not replayed
+    if off <= 0 or size < off:
         st['offset'] = size
         save_state(st)
         return []
-    if size < off:
-        off = 0
     if size == off:
         return []
     with open(ENGINE_LOG, 'rb') as f:
@@ -102,7 +101,32 @@ def read_new_lines(st):
     return [l.decode('utf-8', 'replace') for l in lines]
 
 
-def on_limit_line():
+def recent_broker_activity(st, window=180):
+    """True when the broker carried an app CONNECT within the last `window` s.
+    A limit line in the engine log only belongs to a lane when the app was
+    actually going through the broker; a limit on Direct/Privado must never
+    park the home lane."""
+    try:
+        s = api('/status', timeout=5)
+    except Exception:
+        return False
+    conn = int(s.get('connects') or 0)
+    now = time.time()
+    if conn != int(st.get('seen_connects') or 0):
+        st['seen_connects'] = conn
+        st['last_connect_at'] = now
+        save_state(st)
+        return True
+    return (now - float(st.get('last_connect_at') or 0)) <= window
+
+
+def on_limit_line(st):
+    if not recent_broker_activity(st):
+        global _last_idle_note
+        if time.time() - _last_idle_note > 300:
+            _last_idle_note = time.time()
+            log('limit line seen but broker idle (traffic was not through a lane); ignoring')
+        return
     try:
         s = api('/status', timeout=5)
     except Exception as e:
@@ -166,18 +190,25 @@ def probe_due_lanes():
 
 
 _last_parked_note = 0.0
+_last_idle_note = 0.0
 
 
 def main():
     os.makedirs(LOG_DIR, exist_ok=True)
     st = load_state()
-    log('lane-keeper up (offset=%s)' % st.get('offset'))
+    if not st.get('offset'):
+        try:
+            st['offset'] = os.path.getsize(ENGINE_LOG)
+        except Exception:
+            st['offset'] = 0
+        save_state(st)
+    log('lane-keeper up (offset=%s, skipping history)' % st.get('offset'))
     last_probe_scan = 0
     while True:
         try:
             lines = read_new_lines(st)
             if any('Free usage limit reached' in l for l in lines):
-                on_limit_line()
+                on_limit_line(st)
             now = time.time()
             if now - last_probe_scan >= 15 and broker_up():
                 last_probe_scan = now

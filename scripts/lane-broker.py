@@ -320,34 +320,27 @@ def handle_client(conn):
             conn.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\n')
             with LOCK:
                 RUNTIME['_connects'] = int(RUNTIME.get('_connects') or 0) + 1
-            # fast path: lane free right now
-            lane = None
-            for cand in enabled_lanes():
-                if lane_parked_left(cand['id']) <= 0:
-                    lane = cand
-                    break
-            held = leftover
-            deadline = time.time() + 2400
-            while lane is None and time.time() < deadline:
-                # wait for held payload (ClientHello) only to observe liveness
+            # When every lane is parked, do NOT hold the CONNECT: the engine's
+            # header timeout fires and the app looks dead. Fall through to the
+            # default route (Privado) so the gateway's own FreeUsageLimitError
+            # reaches the app and its normal limit UI / cooldown takes over.
+            lane, _wait = pick_lane()
+            if lane is None:
                 try:
-                    r, _, _ = select.select([conn], [], [], 1.0)
+                    out = _tcp_to(host, port, timeout=12)
                 except Exception:
                     return
-                if r:
-                    try:
-                        chunk = conn.recv(65536)
-                    except Exception:
-                        return
-                    if not chunk:
-                        return  # client gave up
-                    held += chunk
-                    if len(held) > 262144:
-                        held = held[-262144:]
-                lane, _ = pick_lane()
-            if lane is None:
                 with LOCK:
-                    RUNTIME['_blocked_drops'] = int(RUNTIME.get('_blocked_drops') or 0) + 1
+                    RUNTIME['_fallbacks'] = int(RUNTIME.get('_fallbacks') or 0) + 1
+                    last_fb = float(RUNTIME.get('_last_fallback_log') or 0)
+                    announce = time.time() - last_fb > 30
+                    if announce:
+                        RUNTIME['_last_fallback_log'] = time.time()
+                if announce:
+                    log('all lanes parked -> default route for %s:%d (gateway 429 passes through)' % (host, port))
+                if leftover:
+                    out.sendall(leftover)
+                pump(conn, out)
                 return
             # connect upstream through the lane
             try:
@@ -365,11 +358,8 @@ def handle_client(conn):
                 rt['last_used'] = time.time()
                 rt['last_ok_at'] = time.time()
                 RUNTIME['_last_used'] = lane['id']
-                if RUNTIME.get('_blocked_waits'):
-                    RUNTIME['_blocked_waits'] = int(RUNTIME['_blocked_waits']) + 1
-            # flush held payload to upstream, then pump
-            if held:
-                out.sendall(held)
+            if leftover:
+                out.sendall(leftover)
             pump(conn, out)
             return
 
@@ -397,14 +387,15 @@ def handle_client(conn):
             h for h in header_lines if not h.lower().startswith(b'proxy-connection:')) + b'\r\n\r\n' + body[:clen] if clen else (
             ('%s %s HTTP/1.1\r\n' % (parts[0], path)).encode('latin-1') + b'\r\n'.join(
                 h for h in header_lines if not h.lower().startswith(b'proxy-connection:')) + b'\r\n\r\n' + body)
-        lane = None
-        deadline = time.time() + 2400
-        while lane is None and time.time() < deadline:
-            lane, _ = pick_lane()
-            if lane is None:
-                time.sleep(1.0)
+        lane, _wait = pick_lane()
         if lane is None:
-            conn.sendall(b'HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+            try:
+                out = _tcp_to(host, port, timeout=12)
+            except Exception:
+                conn.sendall(b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+                return
+            out.sendall(upstream)
+            pump(conn, out)
             return
         try:
             out = open_via_lane(lane, host, port, timeout=12)

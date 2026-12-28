@@ -1701,14 +1701,14 @@ def cmd_health():
                 auto_mint_guard(base)
             except Exception as e:
                 log(f'mint: guard error: {e!r}')
-        try:
-            check_due_exits(base, cfg)
-        except Exception as e:
-            log(f'api-check: due error: {e!r}')
-        try:
-            auto_restore_if_fresh(base, load_state())
-        except Exception as e:
-            log(f'auto-restore error: {e!r}')
+            try:
+                check_due_exits(base, cfg)
+            except Exception as e:
+                log(f'api-check: due error: {e!r}')
+            try:
+                auto_restore_if_fresh(base, load_state())
+            except Exception as e:
+                log(f'auto-restore error: {e!r}')
         return
 
     cfg = normalize_pool(base)
