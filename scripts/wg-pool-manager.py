@@ -1,34 +1,30 @@
 #!/usr/bin/env pythonw
-"""WireGuard pool manager for arcodeapp egress (single live tunnel, multi-enabled pool).
+"""WireGuard pool manager for arcodeapp egress (single live tunnel, enabled = verified fresh).
 
-Proton Free allows ONE simultaneous WireGuard connection per account, but the
-engine's own auto-resume rotator only walks profiles marked enabled:true. So
-the pool keeps fresh profiles enabled (so auto-resume can walk them) while
-this manager guarantees at most one wireproxy tunnel runs at a time by killing
-leftovers on every health pass.
+Design (2026-12-27, the free-limit night):
+- The opencode gateway rate-limits per EXIT IP and says for how long in the
+  429 `Retry-After` header (measured 59-75 min, per-IP values differ). That
+  header is the only truth about when an exit is usable again; the engine
+  ignores it and its "Reset limit" button rotates blindly.
+- api_check_profile() asks the real free-model endpoint through one exit on a
+  throwaway wireproxy. 200 -> fresh, 429 -> limited + readyAt = now + Retry-After.
+- enabled:true means "verified fresh". Parked (enabled:false) profiles are
+  never dialed (bridge patched 2026-12-27: enabled-only rotation, no reorder).
+- On direct this manager mints new Proton Free configs from the saved account
+  session (confgen), ingests them PARKED, api-checks due/unknown exits and
+  enables fresh ones in place; when a fresh exit exists it flips to WireGuard.
+- On WireGuard it parks exits that get re-limited within 2 min of a hop,
+  records hits, and on any new app-side free-limit rotates in one probed push
+  to the next fresh enabled exit (or falls back to direct if none exists).
+- The profile array order is fixed; indices are resolved by profile id.
 
-Old/burned profiles stay enabled:false (parked) and are only traffic-probed
-from direct.
-
-Commands:
-  health  - every minute. Reorders enabled-first, kills stray wireproxies,
-            checks the active tunnel and rotates when it dies. While on
-            direct: if the manager itself fell back to direct, retries
-            restoring WireGuard with backoff.
-  probe   - every 10 min. Ingests new WireGuard .conf files dropped into
-            Downloads / Downloads\arcode-inbox / wg-inbox as enabled pool
-            members, and traffic-probes parked profiles only while egress is
-            direct, then runs health.
-  restore - one-shot: switch from direct back to WireGuard on the first
-            profile that passes traffic.
-  status  - one-line summary of bridge config/state.
-  both    - ingest + health.
-
+Commands: health | probe | check [--all] | mint [n] | restore | status
 Secrets (PrivateKey/PublicKey/configText) are never logged or printed.
 """
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -170,10 +166,22 @@ def engine_cfg_state():
         mt = int(os.path.getmtime(p) * 1000)
         with open(p, 'r', encoding='utf-8') as f:
             e = json.load(f)
+        # Resolve the engine's active exit to its profile id. Raw indices are
+        # not comparable between the two configs: the manager reorders the
+        # pool (active first, then ranked) while the engine keeps its own order.
+        active_id = None
+        try:
+            profs = e.get('wireguardProfiles') or []
+            i = int(e.get('activeWireguardIndex') or 0)
+            if 0 <= i < len(profs):
+                active_id = profs[i].get('id')
+        except Exception:
+            active_id = None
         return mt, {
             'activeMethod': e.get('activeMethod'),
             'mode': e.get('mode'),
             'activeWireguardIndex': e.get('activeWireguardIndex'),
+            'activeId': active_id,
         }
     except Exception:
         return 0, None
@@ -187,23 +195,76 @@ def bridge_cfg_mtime_ms():
         return 0
 
 
+def _running_wireproxy_port():
+    """Listen port of the wireproxy process that is actually running, if any."""
+    if psutil is None:
+        return None
+    for p in psutil.process_iter(['name']):
+        try:
+            if (p.info.get('name') or '').lower() == 'wireproxy.exe':
+                port = _wireproxy_port(p)
+                if port:
+                    return port
+        except Exception:
+            continue
+    return None
+
+
 def adopt_newer_engine_rotation(base, cfg):
     """If the engine persisted a fresher rotation than the bridge knows about,
-    copy its active method/mode/index into the bridge config (non-disruptive)."""
+    copy its active method/mode over and move the active index BY PROFILE ID.
+
+    Two hard-won rules live here (2026-12-27, the 21:00 flip-flop):
+    - Indices are never copied between configs and the profile array is never
+      reordered while the engine is running. The engine keeps its own in-memory
+      index into the ENABLED list; reordering makes that index name a
+      different exit, so the manager once "adopted" the wrong exit and killed
+      the live tunnel (ECONNRESET loop while it flip-flopped).
+    - Live evidence beats the index: only one wireproxy runs, and its listen
+      port names the exit that is really carrying traffic. If the engine's
+      index disagrees with the running tunnel, follow the running tunnel."""
     emt, es = engine_cfg_state()
     if not es or emt <= bridge_cfg_mtime_ms():
         return cfg
     changed = False
-    for k in ('activeMethod', 'mode', 'activeWireguardIndex'):
+    rot = False
+    for k in ('activeMethod', 'mode'):
         if es.get(k) is not None and cfg.get(k) != es.get(k):
             cfg[k] = es.get(k)
             changed = True
+    if is_wireguard(cfg) and es.get('activeMethod') == 'wireguard':
+        en = enabled_list(cfg)
+        try:
+            cur_idx = int(cfg.get('activeWireguardIndex') or 0) % len(en) if en else 0
+        except Exception:
+            cur_idx = 0
+        cur = en[cur_idx] if en else None
+        target = next((p for p in en if p.get('id') == es.get('activeId')), None)
+        live_port = _running_wireproxy_port()
+        live = next((p for p in en if int(p.get('socksPort') or 0) == live_port), None) if live_port else None
+        if live is not None and target is not None and live.get('id') != target.get('id'):
+            log(f'adopt: engine index names {target.get("label")} but the live tunnel is {live.get("label")} (port {live_port}); following the live tunnel')
+            target = live
+        elif live is not None and target is None:
+            target = live
+        if target is not None and cur is not None and target.get('id') != cur.get('id'):
+            cfg['activeWireguardIndex'] = next(i for i, p in enumerate(en) if p.get('id') == target.get('id'))
+            changed = True
+            rot = True
     if not changed:
         return cfg
     try:
         r = push_cfg(base, cfg, probe=False)
         cfg = r.get('config') or cfg
-        log(f'adopt engine rotation: method={cfg.get("activeMethod")} idx={cfg.get("activeWireguardIndex")}')
+        if rot:
+            en2 = enabled_list(cfg)
+            try:
+                act = en2[int(cfg.get('activeWireguardIndex') or 0) % len(en2)] if en2 else None
+            except Exception:
+                act = None
+            log(f'adopt engine rotation: active exit -> {act.get("label") if act else None} (resolved by profile id, order untouched)')
+        else:
+            log(f'adopt engine rotation: method={cfg.get("activeMethod")} mode={cfg.get("mode")}')
     except Exception as e:
         log(f'adopt engine rotation push failed: {e}')
     return cfg
@@ -218,48 +279,30 @@ def _exit_rank(st, p):
 
 
 def normalize_pool(base):
-    """Enabled profiles first, ranked by exit health, parked after.
-    Active tunnel is index 0 inside the enabled prefix so the engine's next
-    hop (activeIdx+1) lands on the best healthy exit. Multi-enable is
-    intentional: the engine's auto-resume rotator only walks profiles whose
-    enabled flag is true. No live disruption: the active index always follows
-    the active tunnel's id."""
+    """Adopt the engine's latest rotation by profile id, then leave the array
+    order alone. FIXED ORDER is the invariant (2026-12-27): the engine keeps
+    its own in-memory index into the enabled list and writes it back as
+    activeWireguardIndex; any reorder makes that index name a different exit.
+    Health reaches the pool only through enabled flags (park / release) and
+    the manager's own rotate requests, never by reshuffling the list."""
     cfg, state = fetch(base)
     cfg = adopt_newer_engine_rotation(base, cfg)
-    state = fetch(base)[1]
     profs = list(cfg.get('wireguardProfiles') or [])
-    if not profs:
-        return cfg
     en = [p for p in profs if p.get('enabled') is not False]
-    parked = [p for p in profs if p.get('enabled') is False]
-    active, _ = active_profile(cfg)
     if not en:
         return cfg
     try:
-        st = load_state()
+        cur_idx = int(cfg.get('activeWireguardIndex') or 0)
     except Exception:
-        st = {}
-    active_id = active.get('id') if active else en[0].get('id')
-    act = next((p for p in en if p.get('id') == active_id), en[0])
-    others = [p for p in en if p.get('id') != act.get('id')]
-    others.sort(key=lambda p: _exit_rank(st, p))
-    ordered_en = [act] + others
-    ordered = ordered_en + parked
-    idx = 0
-    same_order = [id(p) for p in ordered] == [id(p) for p in profs]
-    cur_idx = cfg.get('activeWireguardIndex')
-    if same_order and cur_idx == idx:
-        return cfg
-    cfg['wireguardProfiles'] = ordered
-    cfg['activeWireguardIndex'] = idx
-    try:
-        r = push_cfg(base, cfg, probe=False)
-        cfg = r.get('config') or cfg
-        en2 = enabled_list(cfg)
-        log(f'normalize: enabled={len(en2)} active={en2[0].get("label") if en2 else None} '
-            f'next={[p.get("label") for p in en2[1:4]]} parked={len(parked)}')
-    except Exception as e:
-        log(f'normalize push failed: {e}')
+        cur_idx = 0
+    if cur_idx >= len(en):
+        cfg['activeWireguardIndex'] = 0
+        try:
+            r = push_cfg(base, cfg, probe=False)
+            cfg = r.get('config') or cfg
+            log(f'normalize: active index clamped (enabled={len(en)})')
+        except Exception as e:
+            log(f'normalize push failed: {e}')
     return cfg
 
 
@@ -390,8 +433,14 @@ def ingest_files(base, st):
             prof = {
                 'id': pid, 'label': label, 'configText': text,
                 'endpoint': info['endpoint'], 'socksPort': port,
-                'enabled': True,  # fresh config = enabled member the engine rotator can walk
+                # Unverified: parked until the endpoint check answers 200 through it
+                # (a new .conf can still be rate-limited on its shared exit IP).
+                'enabled': False,
             }
+            e_new = _health_entry(st, pid)
+            e_new['api'] = 'unknown'
+            e_new['apiAt'] = 0
+            e_new['readyAt'] = 0
             profs.append(prof)
             existing_ids.add(pid)
             existing_labels.add(label.lower())
@@ -404,7 +453,8 @@ def ingest_files(base, st):
         active_id = active.get('id') if active else None
         enabled = [p for p in profs if p.get('enabled') is not False]
         parked = [p for p in profs if p.get('enabled') is False]
-        cfg['wireguardProfiles'] = enabled + parked
+        # Append only: never reorder the array (fixed-order invariant).
+        cfg['wireguardProfiles'] = profs
         if active_id and any(p.get('id') == active_id for p in enabled):
             for i, p in enumerate(enabled):
                 if p.get('id') == active_id:
@@ -412,11 +462,9 @@ def ingest_files(base, st):
                     break
         else:
             cfg['activeWireguardIndex'] = 0
-            if enabled and not active_id:
-                pass
         try:
             push_cfg(base, cfg, probe=False)
-            log(f'ingest pushed: added={[p["label"] for p in added]} enabled={len(enabled)} parked={len(parked)}')
+            log(f'ingest pushed: added={[p["label"] for p in added]} enabled={len(enabled)} parked={len(parked)} (new parked until api-checked)')
         except Exception as e:
             log(f'ingest push failed: {e}')
     if changed:
@@ -506,10 +554,10 @@ def try_restore_wireguard(base, st):
     en = [p for p in profs if p.get('enabled') is not False]
     parked = [p for p in profs if p.get('enabled') is False]
     if not en:
-        # Nothing enabled: promote parked profiles into the walkable set.
-        for p in parked:
-            p['enabled'] = True
-        en, parked = parked, []
+        # Nothing enabled means nothing passed the endpoint check. Never
+        # restore onto a burned exit: that is the 21:30 / 21:40 double limit.
+        log('restore: no fresh (api-checked) exit enabled; staying on direct')
+        return False
     # Start bridge's probe walk from cursor (multi-enabled branch cycles from forceIndex).
     cursor = int(st.get('restoreCursor') or 0) % len(en)
     st['restoreCursor'] = (cursor + 1) % len(en)
@@ -713,9 +761,296 @@ def handle_resume_stall(base, st):
 
 
 DIAG_RESET_RE = re.compile(r'\[auto-resume\] reset: wireguard \([^)]*->\s*([0-9A-Fa-f:.]+)\):\s*WireGuard\s+(.+?)\s+\(')
+LOCAL_LOG = os.path.join(DATA_DIR, 'log', 'opencode-local.log')
+RE_LOCAL_LIMIT = re.compile(r'^timestamp=(\S+)\s+level=\w+.*Free usage limit reached')
+RE_RESTORE_HOP = re.compile(r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})Z restore: ON WIREGUARD via (.+?) ip=([0-9A-Fa-f:.]+)')
 BAD_HOP_SEC = 120
 HITS_WINDOW_MS = 24 * 3600 * 1000
-HARD_WAIT_MS = 24 * 3600 * 1000
+HARD_WAIT_MS = 70 * 60 * 1000
+
+
+def _tail_lines(path, nbytes=262144):
+    try:
+        with open(path, 'rb') as f:
+            f.seek(max(0, os.path.getsize(path) - nbytes))
+            return f.read().decode('utf-8', errors='replace').splitlines()
+    except Exception:
+        return []
+
+
+def _limit_times():
+    """Every free-limit surfaced to the app, from the engine's own log.
+
+    The app logs [auto-resume] heal only when its throttled healer actually
+    fires. A second limit inside the throttle window (2026-12-27 18:04Z, 61 s
+    after a resume) appeared ONLY as a session error here, so the diag-log
+    healer alone misclassified that hop as "good" two minutes later."""
+    out = []
+    for line in _tail_lines(LOCAL_LOG):
+        m = RE_LOCAL_LIMIT.match(line)
+        if not m:
+            continue
+        try:
+            ts = m.group(1)[:23].rstrip('Z')
+            out.append(datetime.strptime(ts, '%Y-%m-%dT%H:%M:%S.%f').replace(tzinfo=timezone.utc).timestamp() * 1000)
+        except Exception:
+            pass
+    return sorted(out)
+
+
+def _restore_hops():
+    """Manager-driven restores count as hops too (same 2-minute re-limit rule)."""
+    out = []
+    for line in _tail_lines(LOG):
+        m = RE_RESTORE_HOP.match(line)
+        if not m:
+            continue
+        try:
+            ts = datetime.strptime(m.group(1), '%Y-%m-%dT%H:%M:%S').replace(tzinfo=timezone.utc).timestamp() * 1000
+            out.append({'ts': ts, 'label': m.group(2).strip(), 'ip': m.group(3), 'resume': ts})
+        except Exception:
+            pass
+    return out
+
+
+# ---- Endpoint truth: ask the free-model gateway through each exit ----------
+# The gateway answers 429 {"error":{"type":"FreeUsageLimitError"}} with a
+# Retry-After header in seconds (measured 2026-12-27: 59-75 min). That header
+# is the only reliable "when is this exit usable again" signal; the engine
+# ignores it, and a plain ipify probe cannot see a rate limit at all.
+API_URL = 'https://opencode.ai/inference/openai/v1/chat/completions'
+API_MODEL = 'deepseek-v4.1-flash-free'
+API_CHECK_PORT = 25841
+API_BODY = json.dumps({'model': API_MODEL, 'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 1, 'stream': False})
+WIREPROXY_EXE = os.path.join(HOME, 'Downloads', 'arcode-opensource-2027.2.21.21-v2-beta-win-x64', 'deps', 'wireproxy', 'wireproxy.exe')
+DEFAULT_READY_SEC = 65 * 60
+API_DUE_MAX_PER_RUN = 4
+UNKNOWN_RETRY_MS = 15 * 60 * 1000
+
+
+def api_check_profile(p):
+    """Ask the free-model endpoint through one exit on a temp wireproxy.
+
+    Returns {'status': 'fresh'|'limited'|'notunnel'|'other', 'retry_after': s}.
+    ONLY call while egress is on direct (Proton Free = one tunnel per account).
+    """
+    conf = p.get('configText') or ''
+    if not conf.strip():
+        return {'status': 'noconf'}
+    text = re.sub(r'BindAddress\s*=\s*127\.0\.0\.1:\d+', 'BindAddress = 127.0.0.1:%d' % API_CHECK_PORT, conf)
+    if text == conf:
+        text = conf.rstrip() + '\n\n[Socks5]\nBindAddress = 127.0.0.1:%d\nUsername = \nPassword = \n' % API_CHECK_PORT
+    tmp = os.path.join(os.environ.get('TEMP', '.'), 'opencode', 'api-check')
+    os.makedirs(tmp, exist_ok=True)
+    cfg_path = os.path.join(tmp, re.sub(r'[^a-zA-Z0-9_-]', '_', p.get('id') or 'x') + '.conf')
+    with open(cfg_path, 'w', encoding='utf-8') as f:
+        f.write(text)
+    proc = None
+    try:
+        # creationflags=NO_WINDOW: the task runs under pythonw (no console), so a
+        # console child would pop its own black window on screen. Never again.
+        proc = subprocess.Popen([WIREPROXY_EXE, '-c', cfg_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                cwd=os.path.dirname(WIREPROXY_EXE), creationflags=NO_WINDOW,
+                                stdin=subprocess.DEVNULL)
+        up = False
+        for _ in range(32):
+            time.sleep(0.25)
+            s = socket.socket()
+            s.settimeout(0.4)
+            try:
+                s.connect(('127.0.0.1', API_CHECK_PORT))
+                up = True
+            except Exception:
+                pass
+            finally:
+                s.close()
+            if up:
+                break
+        if not up:
+            return {'status': 'notunnel'}
+        time.sleep(0.8)
+        r = subprocess.run(['curl.exe', '-s', '-S', '--max-time', '40', '--socks5-hostname', '127.0.0.1:%d' % API_CHECK_PORT,
+                            '-D', '-', '-o', os.devnull, '-w', '\n%{http_code}', '-X', 'POST', API_URL,
+                            '-H', 'content-type: application/json', '--data', API_BODY],
+                           capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60,
+                           creationflags=NO_WINDOW, stdin=subprocess.DEVNULL)
+        if r.returncode != 0:
+            return {'status': 'notunnel'}
+        out = r.stdout or ''
+        code = out.strip().split('\n')[-1].strip()
+        ra = re.search(r'(?im)^retry-after:\s*(\d+)', out)
+        if code == '200':
+            return {'status': 'fresh', 'http': code}
+        if code == '429':
+            return {'status': 'limited', 'http': code, 'retry_after': int(ra.group(1)) if ra else None}
+        return {'status': 'other', 'http': code}
+    except Exception as e:
+        return {'status': 'error', 'err': str(e)[:80]}
+    finally:
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.wait(3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        time.sleep(0.5)
+
+
+def _utc_hhmm(ms):
+    return time.strftime('%H:%MZ', time.gmtime(ms / 1000.0))
+
+
+def apply_api_result(st, p, res, now):
+    """Fold one api-check result into the ledger."""
+    e = _health_entry(st, p.get('id'))
+    e['apiAt'] = now
+    status = res.get('status')
+    if status == 'fresh':
+        e['api'] = 'fresh'
+        e['lastGood'] = now
+        e['probation'] = False
+        e['readyAt'] = 0
+        e['limitedProbes'] = 0
+        log(f"api-check: {p.get('label')} FRESH (200); good until its next 429")
+    elif status == 'limited':
+        sec = int(res.get('retry_after') or DEFAULT_READY_SEC)
+        e['api'] = 'limited'
+        # Probing a locked exit right at its Retry-After deadline re-locks it
+        # (measured 2026-12-28: SG-FREE_18 gave 60 min at 06:13, probed at
+        # 07:16, came back locked 73 min). Leave a growing margin on top so
+        # the exit is left alone until well past the deadline.
+        n = int(e.get('limitedProbes') or 0) + 1
+        e['limitedProbes'] = n
+        margin_min = min(45, 10 * n)
+        e['readyAt'] = now + (sec + margin_min * 60) * 1000
+        log(f"api-check: {p.get('label')} limited (429, Retry-After {sec}s, probe #{n}) -> ready {_utc_hhmm(e['readyAt'])} (+{margin_min}m margin)")
+    elif status == 'notunnel':
+        e['api'] = 'notunnel'
+        log(f"api-check: {p.get('label')} tunnel not passing right now")
+    else:
+        e['api'] = status or 'other'
+        log(f"api-check: {p.get('label')} {status} {res.get('http') or res.get('err') or ''}".strip())
+    return e
+
+
+def _apply_fresh_flags(base, cfg, st, fresh_ids, targets):
+    """Enable exactly the exits that just answered 200, disabled the rest of
+    `targets`. Array order is never changed (fixed-order invariant)."""
+    profs = cfg.get('wireguardProfiles') or []
+    tset = set(targets)
+    for p in profs:
+        if p.get('id') in tset:
+            p['enabled'] = p.get('id') in fresh_ids
+    cfg['activeWireguardIndex'] = 0
+    try:
+        r = push_cfg(base, cfg, probe=False)
+        cfg2 = r.get('config') or cfg
+    except Exception as e:
+        log(f'api-check push failed: {e}')
+        return cfg
+    en = [p.get('label') for p in (cfg2.get('wireguardProfiles') or []) if p.get('enabled') is not False]
+    log(f"api-check: enabled now {en}")
+    return cfg2
+
+
+def cmd_check(all_=False):
+    """Sweep the free-model endpoint through exits while on direct.
+    --all tests every profile; default tests only the enabled ones."""
+    st = load_state()
+    base = bridge_base()
+    try:
+        cfg, state = fetch(base)
+    except Exception as e:
+        log(f'api-check: bridge unreachable ({e})')
+        return
+    if is_wireguard(cfg) or state.get('rotating'):
+        log('api-check: skipped (wireguard live)')
+        return
+    profs = cfg.get('wireguardProfiles') or []
+    en = [p for p in profs if p.get('enabled') is not False]
+    targets = [p.get('id') for p in (profs if all_ else en)]
+    fresh = set()
+    for p in profs:
+        if p.get('id') not in targets:
+            continue
+        res = api_check_profile(p)
+        now = now_ms()
+        apply_api_result(st, p, res, now)
+        if res.get('status') == 'fresh':
+            fresh.add(p.get('id'))
+        save_state(st)
+    cfg, state = fetch(base)
+    if is_wireguard(cfg) or state.get('rotating'):
+        log('api-check: aborted flag update (wireguard became live)')
+        return
+    _apply_fresh_flags(base, cfg, load_state(), fresh, targets)
+
+
+def check_due_exits(base, cfg):
+    """On direct: exits whose Retry-After has passed get ONE api-check; fresh
+    ones are re-enabled in place. Capped per run so health stays quick."""
+    try:
+        cfg, state = fetch(base)
+    except Exception:
+        return cfg
+    if is_wireguard(cfg) or state.get('rotating'):
+        return cfg
+    st = load_state()
+    profs = cfg.get('wireguardProfiles') or []
+    health = st.get('exitHealth') or {}
+    now = now_ms()
+    due = []
+    for p in profs:
+        if p.get('enabled') is not False:
+            continue
+        e = health.get(p.get('id')) or {}
+        api = e.get('api')
+        api_at = int(e.get('apiAt') or 0)
+        if api in (None, 'unknown'):
+            due.append((0, p))  # never asked the gateway through this exit
+            continue
+        if api in ('notunnel', 'other', 'error', 'noconf'):
+            if now - api_at >= UNKNOWN_RETRY_MS:
+                due.append((api_at, p))
+            continue
+        ready = int(e.get('readyAt') or 0)
+        if not ready or now < ready:
+            continue
+        if api_at >= ready:
+            continue  # already checked since it became ready
+        due.append((ready, p))
+    due.sort(key=lambda x: x[0])
+    for _, p in due[:API_DUE_MAX_PER_RUN]:
+        res = api_check_profile(p)
+        now2 = now_ms()
+        apply_api_result(st, p, res, now2)
+        if res.get('status') == 'fresh':
+            e = _health_entry(st, p.get('id'))
+            e['readyAt'] = 0
+            # enable in place: array order untouched
+            profs2 = None
+            cfg2, _ = fetch(base)
+            if is_wireguard(cfg2):
+                save_state(st)
+                return cfg2
+            for q in cfg2.get('wireguardProfiles') or []:
+                if q.get('id') == p.get('id'):
+                    q['enabled'] = True
+            try:
+                r = push_cfg(base, cfg2, probe=False)
+                cfg = r.get('config') or cfg2
+                en = [x.get('label') for x in (cfg.get('wireguardProfiles') or []) if x.get('enabled') is not False]
+                log(f"api-check: {p.get('label')} re-enabled in place; enabled now {en}")
+            except Exception as e:
+                log(f'api-check enable push failed: {e}')
+        save_state(st)
+    return cfg
 
 
 def _norm_label(s):
@@ -744,11 +1079,18 @@ def _health_entry(st, pid):
 def _note_bad(st, pid, ts):
     e = _health_entry(st, pid)
     hits = [t for t in (e.get('hits') or []) if ts - t < HITS_WINDOW_MS]
+    if hits and abs(ts - hits[-1]) < 1500:
+        # same limit event seen by two watchers (bad-hop + live-limit): one hit
+        e['hits'] = hits
+        e['lastBad'] = max(int(e.get('lastBad') or 0), ts)
+        e['readyAt'] = int(ts) + DEFAULT_READY_SEC * 1000
+        return e
     hits.append(ts)
     e['hits'] = hits
     e['lastBad'] = ts
     e['fails'] = int(e.get('fails') or 0) + 1
     e['probation'] = True
+    e['readyAt'] = int(ts) + DEFAULT_READY_SEC * 1000
     return e
 
 
@@ -769,16 +1111,12 @@ def park_flagged_exits(base, cfg, st):
     """If an auto-resume lands on an exit and the very next turn is already
     free-limited again (<2 min), that exit is flagged at the provider: park
     it so future hops never waste a rotation on it."""
-    try:
-        size = os.path.getsize(DIAG_LOG)
-        with open(DIAG_LOG, 'rb') as f:
-            f.seek(max(0, size - 262144))
-            raw = f.read().decode('utf-8', errors='replace')
-    except Exception:
+    raw_lines = _tail_lines(DIAG_LOG)
+    if not raw_lines:
         return
     resets = []
     cur = None
-    for line in raw.splitlines():
+    for line in raw_lines:
         if len(line) < 24 or line[4] != '-':
             continue
         try:
@@ -797,6 +1135,8 @@ def park_flagged_exits(base, cfg, st):
         elif ('[auto-resume] heal' in line and 'after provider.free-limit' in line
               and cur['resume'] is not None and cur['heal'] is None):
             cur['heal'] = ts
+    limit_times = _limit_times()
+    resets.extend(_restore_hops())
     handled = st.setdefault('badHopHandled', [])
     good_seen = st.setdefault('goodHopHandled', [])
     to_park = []
@@ -805,9 +1145,14 @@ def park_flagged_exits(base, cfg, st):
     for r in resets:
         if r['resume'] is None:
             continue
-        if r['heal'] is not None:
-            dt = (r['heal'] - r['resume']) / 1000.0
-            if dt < 0 or dt > BAD_HOP_SEC:
+        # A hop is bad if a free-limit hit the app within 2 min of its resume,
+        # whether or not the engine's throttled healer logged a [heal] line.
+        bad_at = r.get('heal')
+        if bad_at is None:
+            bad_at = next((t for t in limit_times if r['resume'] < t <= r['resume'] + BAD_HOP_SEC * 1000), None)
+        if bad_at is not None:
+            dt = (bad_at - r['resume']) / 1000.0
+            if dt <= 0 or dt > BAD_HOP_SEC:
                 continue
             key = '%d|%s' % (int(r['ts']), r['ip'])
             if key in handled:
@@ -886,18 +1231,20 @@ def park_flagged_exits(base, cfg, st):
         log(f'bad-hop: push failed: {e}')
 
 
-RECYCLE_BASE_MIN = 20
-RECYCLE_MAX_MIN = 180
+RECYCLE_BASE_MIN = 65
+RECYCLE_MAX_MIN = 240
 
 
 def release_cooled_exits(base, st):
-    """Recycle parked exits with a health-budget cooldown: 20 min after the
-    first bad hop, 40 min after the second, then a hard 24 h floor from the
-    last burn (rolling-reset safe). UTC 00:00 gives every parked exit one
-    extra retry slot per day without wiping its failure history. Released
-    exits get probation=True and queue BEHIND healthy exits; the official
-    engine request is the verification - if it 429s, the ledger parks it
-    again. Nothing here trusts a clock alone."""
+    """Recycle parked exits on a cooldown tuned to the observed bucket reset:
+    ~65 min after the first bad hop, doubling on repeats (130 -> 240 cap), with
+    a 70 min floor from the last burn. (Measured 2026-12-27: every exit that
+    hit a free-limit came back with a reset time 60-65 min after the hit; a
+    20 min recycle just re-burned the same bucket and doubled the penalty.)
+    UTC 00:00 gives every parked exit one extra retry slot per day without
+    wiping its failure history. Released exits get probation=True and queue
+    BEHIND healthy exits; the official engine request is the verification -
+    if it 429s, the ledger parks it again. Nothing here trusts a clock alone."""
     today_utc = time.strftime('%Y-%m-%d', time.gmtime())
     if st.get('resetDay') != today_utc:
         st['resetDay'] = today_utc
@@ -915,6 +1262,12 @@ def release_cooled_exits(base, st):
     now = now_ms()
     due = []
     for pid, at in parked.items():
+        ready = int((health.get(pid) or {}).get('readyAt') or 0)
+        if ready:
+            # Exact gateway Retry-After is known: release only once it is past.
+            if now >= ready:
+                due.append(pid)
+            continue
         n = max(1, int(counts.get(pid) or 1))
         cd = min(RECYCLE_MAX_MIN, RECYCLE_BASE_MIN * (2 ** (n - 1))) * 60 * 1000
         if n >= 2:
@@ -943,17 +1296,12 @@ def release_cooled_exits(base, st):
             _health_entry(st, pid)['probation'] = True
     if not released:
         return 0
+    # Re-enable IN PLACE: never reorder the array (the engine's active index
+    # into the enabled list must keep naming the same exit). Released exits
+    # join the enabled set at their existing array positions; they carry
+    # probation=True in the ledger, which the next release cycle's health
+    # bookkeeping and the bad-hop watcher both honour.
     en_after = [p for p in profs if p.get('enabled') is not False]
-    parked_list = [p for p in profs if p.get('enabled') is False]
-    if active_id and any(p.get('id') == active_id for p in en_after):
-        act = next(p for p in en_after if p.get('id') == active_id)
-        others = [p for p in en_after if p.get('id') != active_id]
-        healthy = [p for p in others if not ((st.get('exitHealth') or {}).get(p.get('id')) or {}).get('probation')]
-        probation = [p for p in others if p not in healthy]
-        healthy.sort(key=lambda p: _exit_rank(st, p))
-        probation.sort(key=lambda p: _exit_rank(st, p))
-        en_after = [act] + healthy + probation
-    cfg['wireguardProfiles'] = en_after + parked_list
     if active_id and any(p.get('id') == active_id for p in en_after):
         cfg['activeWireguardIndex'] = next(i for i, p in enumerate(en_after) if p.get('id') == active_id)
     else:
@@ -961,8 +1309,349 @@ def release_cooled_exits(base, st):
     push_cfg(base, cfg, probe=False)
     st['badHopParked'] = parked
     save_state(st)
-    log(f"recycle: released {released} into probation; enabled now {[p.get('label') for p in en_after]} active={active_id}")
+    log(f"recycle: released {released} into probation; enabled now {[p.get('label') for p in en_after]} active={en_after[cfg['activeWireguardIndex']].get('label') if en_after else None}")
     return len(released)
+
+
+def handle_live_limit(base, cfg, st):
+    """The app logged a free-limit while on WireGuard: the live exit is burned
+    at the gateway. Record the hit, park it and flip to the next api-verified
+    fresh enabled exit in ONE probed push (the bridge only walks enabled
+    profiles). If no fresh exit exists, fall back to direct instead of sitting
+    in a 429 loop. Never fires twice for the same limit timestamp."""
+    times = _limit_times()
+    if not times:
+        return False
+    last = times[-1]
+    st = load_state()
+    handled = int(st.get('liveLimitHandled') or 0)
+    if last <= handled + 1500:
+        return False
+    if now_ms() - last > 10 * 60 * 1000:
+        st['liveLimitHandled'] = last
+        save_state(st)
+        return False
+    cfg, _ = fetch(base)
+    if not is_wireguard(cfg):
+        return False
+    cfg = adopt_newer_engine_rotation(base, cfg)
+    prof, port = active_profile(cfg)
+    if prof is None:
+        return False
+    pid = prof.get('id')
+    st = load_state()
+    st['liveLimitHandled'] = last
+    ent = _note_bad(st, pid, last)
+    st.setdefault('badHopParked', {})[pid] = now_ms()
+    counts = st.setdefault('badHopCount', {})
+    counts[pid] = max(int(counts.get(pid) or 0), int(ent.get('fails') or 1))
+    save_state(st)
+    log(f"live-limit: {prof.get('label')} rate-limited at {_utc_hhmm(last)} (hits24={len(ent.get('hits') or [])}, fails={ent.get('fails')}); rotating to a fresh exit")
+    en = enabled_list(cfg)
+    health = st.get('exitHealth') or {}
+    now = now_ms()
+    cands = []
+    for i, p in enumerate(en):
+        if p.get('id') == pid:
+            continue
+        e = health.get(p.get('id')) or {}
+        if e.get('api') == 'fresh' and int(e.get('readyAt') or 0) <= now:
+            cands.append(p.get('id'))
+    if not cands:
+        fallback_direct(base, 'live exit rate-limited; no fresh exit in pool')
+        return True
+    # single probed push: burned exit disabled, index on the first fresh candidate
+    for q in cfg.get('wireguardProfiles') or []:
+        if q.get('id') == pid:
+            q['enabled'] = False
+    en2 = enabled_list(cfg)
+    tpos = next((i for i, p in enumerate(en2) if p.get('id') in cands), None)
+    if tpos is None:
+        fallback_direct(base, 'live limit: no fresh candidate after park')
+        return True
+    target = en2[tpos]
+    cfg['activeWireguardIndex'] = tpos
+    cfg['activeMethod'] = 'wireguard'
+    cfg['mode'] = 'wireguard'
+    cleanup_wireproxies(keep_port=port)
+    time.sleep(0.3)
+    t0 = time.time()
+    try:
+        res = push_cfg(base, cfg, probe=True, timeout=260)
+    except Exception as e:
+        log(f'live-limit: rotate push failed after {time.time()-t0:.1f}s: {e}')
+        fallback_direct(base, 'live limit: rotate push failed')
+        return True
+    c2 = res.get('config') or {}
+    pr = res.get('probe') or {}
+    if res.get('ok') and pr.get('ok') and is_wireguard(c2):
+        en3 = enabled_list(c2)
+        act = en3[int(c2.get('activeWireguardIndex') or 0) % len(en3)] if en3 else {}
+        log(f"live-limit: rotated to {act.get('label')} via {pr.get('ip')} in {time.time()-t0:.1f}s; parked {prof.get('label')}; enabled now {[p.get('label') for p in en3]}")
+        return True
+    log(f'live-limit: no fresh exit passed traffic in {time.time()-t0:.1f}s ({str(pr.get("error") or res.get("error") or "")[:80]})')
+    fallback_direct(base, 'live limit: no fresh exit passed traffic')
+    return True
+
+
+# ---- Direct + system VPN rescue: Windscribe (2026-12-28) --------------------
+# When egress is direct through a system VPN, a free-limit is tied to that VPN
+# exit IP. Windscribe's CLI can rotate the IP on the current server
+# (`ip rotate`, exit 2 = rotation in progress) or reconnect; a new IP clears
+# the limit the same way a manual reconnect does. If no VPN is up, connect
+# Windscribe (logged-in account) so direct traffic stops hitting a burned IP.
+WINDSCRIBE_CLI = r'C:\Program Files\Windscribe\windscribe-cli.exe'
+WS_ROTATE_GAP_MS = 45 * 1000
+
+
+def _ws_run(args, timeout=45):
+    r = subprocess.run([WINDSCRIBE_CLI] + args, capture_output=True, text=True, encoding='utf-8',
+                       errors='replace', timeout=timeout, creationflags=NO_WINDOW, stdin=subprocess.DEVNULL)
+    return r.returncode, ((r.stdout or '') + (r.stderr or '')).strip()
+
+
+def _ws_status(st=None):
+    try:
+        rc, txt = _ws_run(['status'], 20)
+    except Exception as e:
+        return {'ip': None, 'conn': None, 'data': None, 'raw': '', 'err': str(e)[:80]}
+    ip = re.search(r'IP:\s+([0-9a-f:.]+)', txt)
+    conn = re.search(r'Connection:\s+(.+)', txt)
+    data = re.search(r'Data usage:\s+([^\n]+)', txt)
+    login = re.search(r'Login:\s+(.+)', txt)
+    return {'rc': rc, 'ip': ip.group(1) if ip and '(VPN)' in txt else None,
+            'conn': conn.group(1).strip() if conn else None,
+            'data': data.group(1).strip() if data else None,
+            'login': login.group(1).strip() if login else None, 'raw': txt}
+
+
+def _ws_connected_ip(st, want_different_from=None, tries=22):
+    """Poll windscribe-cli status until connected; return its IP when it
+    differs from want_different_from (if given)."""
+    for _ in range(tries):
+        time.sleep(1.5)
+        s = _ws_status(st)
+        if s.get('ip') and 'connected' in str(s.get('conn') or '').lower():
+            if want_different_from is None or s['ip'] != want_different_from:
+                return s
+    return _ws_status(st)
+
+
+def _public_ip():
+    try:
+        r = subprocess.run(['curl.exe', '-s', '-S', '--max-time', '12', 'https://api.ipify.org'], capture_output=True,
+                           text=True, timeout=18, creationflags=NO_WINDOW, stdin=subprocess.DEVNULL)
+        ip = (r.stdout or '').strip()
+        return ip if re.match(r'^[0-9a-f:.]+$', ip) else None
+    except Exception:
+        return None
+
+
+def _gate_status():
+    """Does the CURRENT public IP pass the free-model gateway's rate gate?
+    The gateway checks the IP limit before validating the body: 429
+    FreeUsageLimitError = burned; any other answer (400/200) = passes.
+    Small fixed body, no auth, no model call when limited."""
+    try:
+        r = subprocess.run(['curl.exe', '-s', '-S', '--max-time', '25', '-D', '-', '-o', os.devnull, '-w', '\n%{http_code}',
+                            '-X', 'POST', API_URL, '-H', 'content-type: application/json', '--data', API_BODY],
+                           capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=35,
+                           creationflags=NO_WINDOW, stdin=subprocess.DEVNULL)
+        out = r.stdout or ''
+        code = out.strip().split('\n')[-1].strip() if out.strip() else ''
+        ra = re.search(r'(?im)^retry-after:\s*(\d+)', out)
+        if code == '429':
+            return {'status': 'limited', 'retry_after': int(ra.group(1)) if ra else None}
+        if code in ('200', '400', '401', '403', '404', '422'):
+            return {'status': 'ok', 'http': code}
+        return {'status': 'unknown', 'http': code or ('rc=%s' % r.returncode)}
+    except Exception as e:
+        return {'status': 'unknown', 'err': str(e)[:60]}
+
+
+# Free Windscribe locations by nickname (windscribe-cli connect takes country,
+# region, city or nickname — NOT the full "Region - City - Nickname" line).
+# Order tries a spread of countries if a reconnect keeps landing on a burned
+# exit IP.
+WS_FREE_LOCS = [
+    'Stroopwafel', 'Wurstchen', 'Crumpets', 'Alphorn', 'Comfort Zone',
+    'Empire', 'Fjord', 'No Vampires', 'Tulip', 'Sausage Party', '1984',
+    'Lindenhof', 'Maple Leaks', 'Expo 67', 'Vansterdam', 'Inside Job',
+    'Peachtree', 'BBQ', 'Snow', 'Vice', 'Dogg', 'Cobain', 'Victoria', 'Jardin',
+]
+
+
+def _ws_connect_and_wait(loc_args, before, tries=24):
+    try:
+        rc, out = _ws_run(['connect'] + loc_args, 60)
+        if rc != 0:
+            log(f'ws-rotate: connect {" ".join(loc_args) or "(current)"} rc={rc} {" ".join(out.split())[:70]}')
+    except Exception as e:
+        log(f'ws-rotate: connect error {e!r}')
+    return _ws_connected_ip(None, want_different_from=before, tries=tries)
+
+
+def windscribe_rotate(st=None):
+    """New VPN exit IP that ALSO passes the free-model rate gate.
+    1) `ip rotate` (Pro) 2) disconnect/connect on the same server (Free: the
+    first reconnect usually changes the IP) 3) hop across free locations.
+    Stops at the first IP whose gate probe is not 429. Returns the IP or None."""
+    if not os.path.exists(WINDSCRIBE_CLI):
+        return None
+    st = st or _ws_status()
+    before = st.get('ip')
+    if not before:
+        return None
+    # Windscribe Free: `ip rotate` is Pro-only (rc=1 "Could not rotate IP").
+    try:
+        rc, out = _ws_run(['ip', 'rotate'], 45)
+    except Exception as e:
+        log(f'ws-rotate: ip rotate error {e!r}')
+        rc, out = -1, ''
+    if rc == 0 or rc == 2:
+        s = _ws_connected_ip(None, want_different_from=before, tries=16)
+        if s.get('ip') and s['ip'] != before and 'connected' in str(s.get('conn') or '').lower():
+            g = _gate_status()
+            log(f"ws-rotate: {before} -> {s['ip']} (ip rotate) gate={g.get('status')} {g.get('retry_after') or ''}")
+            if g.get('status') == 'ok':
+                return s['ip']
+            before = s['ip']
+        else:
+            log('ws-rotate: ip rotate returned ok but IP did not change')
+    else:
+        log(f'ws-rotate: ip rotate unavailable (rc={rc}: {" ".join(out.split())[:60]}); reconnecting')
+    # same-server reconnects
+    for tries in range(3):
+        log(f'ws-rotate: reconnecting on current server (attempt {tries + 1})')
+        try:
+            _ws_run(['disconnect'], 30)
+            time.sleep(2)
+        except Exception as e:
+            log(f'ws-rotate: disconnect error {e!r}')
+        s = _ws_connect_and_wait([], before)
+        if s.get('ip') and s['ip'] != before and 'connected' in str(s.get('conn') or '').lower():
+            g = _gate_status()
+            log(f"ws-rotate: {before} -> {s['ip']} ({s.get('conn')}) gate={g.get('status')} {g.get('retry_after') or ''}")
+            if g.get('status') == 'ok':
+                return s['ip']
+            before = s['ip']
+    # location hops
+    for loc in WS_FREE_LOCS:
+        if loc.lower() in str(st.get('conn') or '').lower():
+            continue
+        log(f'ws-rotate: hopping to {loc}')
+        try:
+            _ws_run(['disconnect'], 30)
+            time.sleep(2)
+        except Exception as e:
+            log(f'ws-rotate: disconnect error {e!r}')
+        s = _ws_connect_and_wait([loc], before)
+        if s.get('ip') and 'connected' in str(s.get('conn') or '').lower():
+            g = _gate_status()
+            log(f"ws-rotate: {before} -> {s['ip']} ({s.get('conn')}) gate={g.get('status')} {g.get('retry_after') or ''}")
+            if g.get('status') == 'ok':
+                return s['ip']
+            before = s['ip']
+        else:
+            log(f'ws-rotate: {loc} did not connect')
+    log('ws-rotate: every tried IP still passes as limited')
+    return None
+
+
+# Cooldown taken after an app-side free-limit on a residential IP. Measured on
+# 2026-12-28: the gateway 429s every datacenter exit tried (Proton Free x60,
+# Cloudflare WARP, Windscribe free x24, GitHub Codespace) with Retry-After
+# 60-75 min, even for exits never used before. The home ISP IP did answer the
+# app for ~50 min of heavy use before it 429'd. So the only exit worth using is
+# the home IP, and the only fix after a limit is: stop hitting the gateway on
+# that IP until the window has passed (and every stray 429 re-stamps the
+# Retry-After, so no probes during the cooldown), then resume.
+LIMIT_COOLDOWN_MS = (DEFAULT_READY_SEC + 15 * 60) * 1000   # 65 min + 15 min margin
+
+
+def limit_cooldown_left(st=None):
+    """Milliseconds left on the direct-IP cooldown (0 = clear)."""
+    st = st if st is not None else load_state()
+    until = int(st.get('limitCooldownUntil') or 0)
+    return max(0, until - now_ms())
+
+
+def _limit_retry_after(ts_ms):
+    """Pull an explicit Retry-After (if the log line carried one) near the last
+    limit; falls back to the measured default."""
+    try:
+        tail = open(LOCAL_LOG, 'rb').read()[-4000:].decode('utf-8', 'replace')
+    except Exception:
+        return None
+    import re as _re
+    hits = _re.findall(r'retry[-_ ]?after["\s:=]+(\d+)', tail, _re.I)
+    return int(hits[-1]) if hits else None
+
+
+def _system_vpn_up():
+    """True when a non-Wi-Fi/Ethernet adapter (Windscribe/Privado/...) is Up."""
+    try:
+        r = subprocess.run(['powershell.exe', '-NoProfile', '-Command',
+                            "Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.Name -notmatch '^(Wi-Fi|Ethernet|Loopback)' } | ForEach-Object { $_.Name }"],
+                           capture_output=True, text=True, timeout=15, creationflags=NO_WINDOW, stdin=subprocess.DEVNULL)
+        return [l.strip() for l in (r.stdout or '').splitlines() if l.strip()]
+    except Exception:
+        return []
+
+
+def handle_direct_limit(base, st):
+    """Direct mode: the app reported a free-limit on whatever IP it exited
+    from. Record it and stay hands-off: do NOT connect or disconnect any
+    system VPN (Windscribe/Privado are the user's; measured 2026-12-28 every
+    datacenter exit is 429, and flipping a user's VPN drops their session).
+    If a system VPN is up the limit belongs to its exit IP, not the home IP,
+    so the home-IP cooldown already recorded stays as is."""
+    times = _limit_times()
+    if not times:
+        return False
+    last = times[-1]
+    st = load_state()
+    handled = int(st.get('liveLimitHandled') or 0)
+    if last <= handled + 1500:
+        return False
+    if now_ms() - last > 10 * 60 * 1000:
+        st['liveLimitHandled'] = last
+        save_state(st)
+        return False
+    cfg, _ = fetch(base)
+    if is_wireguard(cfg):
+        return False
+    st = load_state()
+    st['liveLimitHandled'] = last
+    sec = _limit_retry_after(last) or DEFAULT_READY_SEC
+    fresh_until = last + max(LIMIT_COOLDOWN_MS, (sec + 15 * 60) * 1000)
+    existing = int(st.get('limitCooldownUntil') or 0)
+    vpn_up = bool(_system_vpn_up())
+    until = existing if (vpn_up and existing > now_ms()) else max(existing, fresh_until)
+    st['limitCooldownUntil'] = until
+    st['lastLimitIp'] = _public_ip()
+    save_state(st)
+    log(f"direct-limit: limit at {_utc_hhmm(last)} on {st['lastLimitIp']} ({'system VPN up' if vpn_up else 'home IP'}); cooldown recorded until {_utc_hhmm(until)} (hands off, no gateway probes)")
+    return True
+
+
+def auto_restore_if_fresh(base, st):
+    """On direct: restore to WireGuard only onto an exit the gateway itself
+    just answered 200 for (api == fresh within 15 min)."""
+    now = now_ms()
+    health = (st.get('exitHealth') or {})
+    cfg, _ = fetch(base)
+    if is_wireguard(cfg):
+        return False
+    fresh = []
+    for p in enabled_list(cfg):
+        e = health.get(p.get('id')) or {}
+        if e.get('api') == 'fresh' and now - int(e.get('apiAt') or 0) < 15 * 60 * 1000 and int(e.get('readyAt') or 0) <= now:
+            fresh.append(p.get('label'))
+    if not fresh:
+        return False
+    log(f'auto-restore: fresh exit(s) ready {fresh}; flipping to WireGuard')
+    return try_restore_wireguard(base, st)
 
 
 def cmd_health():
@@ -986,6 +1675,40 @@ def cmd_health():
         # Never switch methods behind the shield toggle; only ingest/probe-safe
         # work happens elsewhere. Use `wg-pool-manager.py restore` to switch on
         # purpose once fresh Proton configs are in the pool.
+        # While here: if the app just got free-limited on direct (+ VPN), the
+        # limit belongs to whatever IP the app exited from. Record it.
+        try:
+            handle_direct_limit(base, load_state())
+        except Exception as e:
+            log(f'direct-limit: error {e!r}')
+        try:
+            cfg, _ = fetch(base)
+            if is_wireguard(cfg):
+                return
+        except Exception:
+            pass
+        # Home-IP cooldown running: keep egress on the home IP (a system VPN's
+        # datacenter IP is always 429) and make ZERO gateway probes on it, so
+        # the Retry-After window can actually run out. Datacenter api-checks
+        # are paused too: every exit tested is permanently limited.
+        left = limit_cooldown_left()
+        if left > 0:
+            return
+        # While here, re-check any exit whose Retry-After has run out, so the
+        # pool refills itself the moment the gateway lets it.
+        if DATACENTER_SWEEP:
+            try:
+                auto_mint_guard(base)
+            except Exception as e:
+                log(f'mint: guard error: {e!r}')
+        try:
+            check_due_exits(base, cfg)
+        except Exception as e:
+            log(f'api-check: due error: {e!r}')
+        try:
+            auto_restore_if_fresh(base, load_state())
+        except Exception as e:
+            log(f'auto-restore error: {e!r}')
         return
 
     cfg = normalize_pool(base)
@@ -995,6 +1718,14 @@ def cmd_health():
         park_flagged_exits(base, cfg, st)
     except Exception as e:
         log(f'bad-hop: watch error: {e!r}')
+    try:
+        cfg, _ = fetch(base)
+        if handle_live_limit(base, cfg, load_state()):
+            return
+        cfg, _ = fetch(base)
+        prof, port = active_profile(cfg)
+    except Exception as e:
+        log(f'live-limit: watch error: {e!r}')
     try:
         if release_cooled_exits(base, load_state()):
             cfg, _ = fetch(base)
@@ -1063,6 +1794,119 @@ def cmd_health():
     st['activeFails'] = 0
     st['restoreNextAt'] = now_ms() + 60000
     save_state(st)
+
+
+# ---- Mint: fresh Proton Free exits from the saved account session ---------
+# protonvpn-wg-confgen keeps ~/.protonvpn-session.json (tied to the account
+# email); with it, configs are minted unattended until the session expires.
+CONFGEN_EXE = os.path.join(DATA_DIR, 'proton', 'protonvpn-wg-confgen.exe')
+PROTON_SESSION = os.path.join(HOME, '.protonvpn-session.json')
+MINT_BATCH = 6
+MINT_MIN_FRESH = 3
+MINT_EVERY_MS = 20 * 60 * 1000
+MINT_MAX_POOL = 90
+DATACENTER_SWEEP = False   # 2026-12-28: Proton Free/WARP/Windscribe/Codespace all 429; don't sweep or mint
+
+
+def _proton_username():
+    try:
+        with open(PROTON_SESSION, encoding='utf-8') as f:
+            return json.load(f).get('username')
+    except Exception:
+        return None
+
+
+def mint_configs(n=MINT_BATCH):
+    """Mint WireGuard configs for Proton Free servers not yet in the pool.
+    Writes into the first inbox dir; ingest adds them parked, api-check
+    decides whether they are fresh. Never prints session material."""
+    user = _proton_username()
+    if not user or not os.path.exists(CONFGEN_EXE):
+        log('mint: skipped (no saved Proton session or confgen missing)')
+        return []
+    try:
+        r = subprocess.run([CONFGEN_EXE, '--username', user, '--list-servers', '--free-only', '--json'], input='', capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=90, creationflags=NO_WINDOW)
+        servers = json.loads(r.stdout or '[]')
+    except Exception as e:
+        log(f'mint: list-servers failed: {e!r}')
+        return []
+    try:
+        cfg, _ = fetch(bridge_base())
+    except Exception:
+        cfg = {}
+    used = {str(p.get('label') or '').lower() for p in (cfg.get('wireguardProfiles') or [])}
+    inbox = INBOX_DIRS[0]
+    os.makedirs(inbox, exist_ok=True)
+    try:
+        for fn in os.listdir(inbox):
+            if fn.lower().endswith('.conf'):
+                used.add(label_from_filename(fn).lower())
+    except Exception:
+        pass
+    cands = [s for s in servers if str(s.get('name') or '').lower() not in used]
+    cands.sort(key=lambda s: (s.get('country') or '', int(s.get('load') or 100)))
+    picked, cc = [], {}
+    for s in cands:
+        c = s.get('country') or '?'
+        if cc.get(c, 0) >= 2:
+            continue
+        picked.append(s)
+        cc[c] = cc.get(c, 0) + 1
+        if len(picked) >= n:
+            break
+    if not picked:
+        log('mint: no unused Proton Free servers left')
+        return []
+    made = []
+    for s in picked:
+        name = str(s.get('name'))
+        out = os.path.join(inbox, re.sub(r'[^A-Za-z0-9#_-]+', '_', name) + '.conf')
+        try:
+            rr = subprocess.run([CONFGEN_EXE, '--username', user, '--server', name, '--free-only', '--no-save', '--output', out], input='', capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=90, creationflags=NO_WINDOW)
+            if rr.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 100:
+                made.append(name)
+            else:
+                log(f'mint: {name} failed rc={rr.returncode}')
+        except Exception as e:
+            log(f'mint: {name} error {e!r}')
+        time.sleep(0.4)
+    log(f'mint: wrote {len(made)} new config(s): {made}')
+    return made
+
+
+def cmd_mint(n=MINT_BATCH):
+    made = mint_configs(n)
+    if made:
+        try:
+            base = bridge_base()
+            ingest_files(base, load_state())
+            cfg, _ = fetch(base)
+            if not is_wireguard(cfg):
+                check_due_exits(base, cfg)
+        except Exception as e:
+            log(f'mint: post-ingest error {e!r}')
+
+
+def auto_mint_guard(base):
+    """Direct mode: keep a small buffer of fresh exits by minting new Proton
+    configs when fewer than MINT_MIN_FRESH are enabled."""
+    try:
+        cfg, _ = fetch(base)
+        if is_wireguard(cfg):
+            return
+        profs = cfg.get('wireguardProfiles') or []
+        en = [p for p in profs if p.get('enabled') is not False]
+        if len(en) >= MINT_MIN_FRESH or len(profs) >= MINT_MAX_POOL:
+            return
+        st = load_state()
+        now = now_ms()
+        if now < int(st.get('mintNextAt') or 0):
+            return
+        st['mintNextAt'] = now + MINT_EVERY_MS
+        save_state(st)
+        mint_configs(MINT_BATCH)
+    except Exception as e:
+        log(f'mint: guard error {e!r}')
 
 
 MAX_PARKED_PROBES = 4
@@ -1164,6 +2008,11 @@ def main():
             cmd_health()
         elif cmd == 'probe':
             cmd_probe()
+        elif cmd == 'check':
+            cmd_check('--all' in sys.argv[2:])
+        elif cmd == 'mint':
+            n_ = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else MINT_BATCH
+            cmd_mint(n_)
         elif cmd == 'restore':
             base_ = bridge_base()
             st_ = load_state()

@@ -1,168 +1,180 @@
 # opencode-egress-keeper
 
 Keeps the Anton Code desktop app (the arcode / OpenCode desktop build with the
-local egress bridge) on a **fresh WireGuard exit** whenever the free tier
-rate-limits the current exit — automatically, in place, mid-session, with no
-clicking around in the UI.
+local egress bridge) working on the **free tier** when the gateway rate-limits
+the exit IP - without waiting out the timer and without touching the user's VPN.
 
-> **What this is not:** it does not create quota and it does not defeat an
-> account-level cap. It rotates the egress IP bucket the free tier counts
-> against, so a limited exit is swapped for a clean one instead of waiting.
-> Read [Honest pros and cons](#honest-pros-and-cons) before using it.
+The app itself is pointed at a local **lane broker** (`127.0.0.1:25888`) that
+carries every request over the first fresh egress lane and holds the request
+for the next fresh lane when the current one is out of quota.
+
+## What we measured (2026-12-28)
+
+The free-model gateway (`https://opencode.ai/inference/openai/v1/...`)
+rate-limits **per exit IP** and answers `429 FreeUsageLimitError` with
+`Retry-After` around 3600-4500 s. Every failed request on a limited IP
+re-stamps that IP's cooldown.
+
+A single one-byte POST is a reliable probe: `429` = IP limited, anything else
+(400 = missing client headers, 200) = IP passes the gate.
+
+Exits tested and **all limited**:
+
+| Exit | Result |
+|---|---|
+| Proton Free, 60+ configs (incl. never used) | 429, 3600-4500 s |
+| Cloudflare WARP via wgcf, fresh account, NL | 429; exits collapse to `104.28.251.138` / `104.28.219.138` |
+| Cloudflare WARP via warp-plus, fresh identity each run | 429, same NL pool |
+| Windscribe free, all 24 locations | 429, 60-74 min |
+| PrivadoVPN free | 429 |
+| GitHub Codespace (Azure), brand new | 429 |
+| 80 scraped public HTTP/SOCKS5 proxies | 0 passed |
+| 904 public Clash nodes (VMess/VLESS/SS/Hysteria2/Trojan/HTTP, 4 lists) | 0 passed |
+
+So a shared datacenter exit is almost never fresh for long. The one exit that
+is fresh for a real stretch is the **home ISP IP**. It works for roughly
+50-80 minutes of heavy use, then hits the same 429; the cooldown is per IP, so
+the timer only runs while nothing sends a request on that IP.
+
+The catch: the user runs a VPN (Privado, Windscribe, ...) that owns the
+default route. A socket **bound to the Wi-Fi adapter's IP** still leaves via
+the Wi-Fi adapter on Windows - source-address routing beats the VPN's
+`0.0.0.0/1 + 128.0.0.0/1` routes. Measured with PrivadoVPN up:
+
+```
+curl https://api.ipify.org                              -> 91.148.246.91   (VPN, limited)
+curl --interface 192.168.100.3 https://api.ipify.org    -> 105.165.6.149   (home ISP, fresh)
+```
+
+`lane-broker.py` uses exactly that: a local HTTP proxy whose outbound sockets
+are bound to the Wi-Fi IP. The app's engine speaks to it like any proxy, the
+user's VPN is never disconnected.
 
 ## How it works
 
-Free-tier quotas are counted per egress IP bucket (IPv4 `/32`, IPv6 `/64`).
-A new WireGuard tunnel usually gives a new exit IP, which is a fresh bucket.
+```
+ Anton Code engine
+   egress: mode=proxy-pool -> http://127.0.0.1:25888
+        |
+        v
+ lane-broker.py (127.0.0.1:25888, control API 127.0.0.1:25889)
+   lanes from lanes.json, first unparked wins
+   - bind    bind_ip=192.168.100.3   home ISP, VPN stays on
+   - socks5  socks5://host:port      optional extra exit
+   - http    http://host:port        optional extra exit
+   - while every lane is parked: answers 200 to CONNECT and HOLDS the
+     ClientHello until a lane frees, then connects and flushes it.
+     No error, no retry, no re-stamped cooldown.
+        ^
+        | /park /unpark /probe /status
+ lane-keeper.py (pythonw, always on)
+   - tails the engine log for "Free usage limit reached"
+     -> POST /park  (the lane that served the app is parked 67 min)
+   - when a park expires -> POST /probe  (one gateway POST on that lane)
+       429  -> park again Retry-After + 2 min
+       pass -> unpark; the held CONNECT flushes and the app continues
+```
 
-```
- free-limit hit
-      │
-      ▼
- engine auto-resume ──► rotate tunnel ──► resume session
-      │                                        │
-      │   fails or slow (>22 s)                │ no request (>9 s)
-      ▼                                        ▼
- wg-stall-watch.py (2 s poll) ──► POST /_arcodeapp/egress/rotate
-      │
-      ▼
- wg-pool-manager.py (1 min health task)
-   ├─ exitHealth ledger: 429s in 24 h, last good, probation
-   ├─ ranked enabled order (healthy first, probation last)
-   ├─ parks exits that get re-limited within 2 min
-   ├─ recycles parked exits: 20 min → 40 min → hard 24 h floor
-   └─ cleans stale wireproxy processes, follows engine rotations
-```
+`fresh-exit-hunter.py` is the evidence tool: it routes one gateway probe
+through each public proxy node via headless mihomo (Clash Meta) and writes
+passing nodes to `%TEMP%\opencode\hunter\passes.jsonl`. None passed on
+2026-12-28; if the public pool gets fresh exits it will find them.
+
+## Files
 
 | Piece | Role |
 |---|---|
-| `scripts/wg-pool-manager.py` | pool manager: rankings, ledger, parking, recycling, health, probe, restore |
-| `scripts/wg-stall-watch.py` | 2 s fast guard: rotates if the engine's reset fails or a resume stalls |
-| `scripts/auto-resume-uncap.py` | clears the engine's rotation-budget counters (`12/h`, `2 per session`, `25 s` pacing) so heals never stop |
-| `scripts/install.ps1` | copies scripts, registers the two scheduled tasks, installs the Startup launchers |
+| `scripts/lane-broker.py` | proxy + control API + hold-until-fresh |
+| `scripts/lane-keeper.py` | log tail -> park on limit; probe on park expiry -> unpark |
+| `scripts/fresh-exit-hunter.py` | test public proxy nodes against the gate; records passes |
+| `scripts/install-lanes.ps1` | installs broker + keeper, Startup launchers, points the bridge at the broker |
+| `scripts/wg-pool-manager.py` | older WireGuard pool manager (hands-off since 2026-12-28; no longer connects/disconnects VPNs) |
+| `scripts/wg-stall-watch.py` | older 2 s rotation guard (only relevant to WireGuard rotation) |
+| `scripts/auto-resume-uncap.py` | clears the engine's rotation-budget counters |
+| `scripts/install.ps1` | older installer for the WireGuard pieces |
 
-## Requirements
+## Install (lanes)
 
-- Windows 10/11
-- The **Anton Code / arcode desktop build** with the local egress bridge
-  (`%APPDATA%\ai.arcode.desktop.dev\opencode\bridge.json`, endpoints under
-  `/_arcodeapp/egress`). This is required: the plain official `opencode`
-  CLI/TUI does not expose that bridge or the engine files these scripts watch,
-  so it is **not supported out of the box**. Other builds exposing the same
-  bridge work too.
-- Python 3.11+ on `PATH` (the `pythonw.exe` of the same install is used)
-- One or more **Proton Free WireGuard `.conf`** profiles imported into the app's
-  egress pool. The scripts never read or log WireGuard keys — they talk to the
-  app's local bridge, which owns the configs.
-- Proton Free allows **one active WireGuard tunnel per account** at a time.
-  All probing in the manager happens only while egress is on Direct, never on
-  top of the live tunnel.
+Requirements: Windows 10/11, Python 3.11+ on PATH, the Anton Code / arcode
+desktop build with its egress bridge on `127.0.0.1:54882`.
 
-## Install
-
-1. Get the files, either way:
-   - **Download ZIP:** on the GitHub page click **Code → Download ZIP**, then
-     right-click the zip → **Extract All** (keep the folder structure).
-   - **Clone:** `git clone https://github.com/Invictus-Anton/opencode-egress-keeper.git`
-2. Open PowerShell inside the extracted/cloned folder (in Explorer: click the
-   address bar, type `powershell`, press Enter), then run — normal user is
-   enough:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
+```
+powershell -ExecutionPolicy Bypass -File scripts\install-lanes.ps1
 ```
 
-The script copies the three `.py` files to
-`%USERPROFILE%\.local\share\opencode\`, registers:
+What it does:
 
-- `arcodeapp-wg-manager-health` — runs `wg-pool-manager.py health` every minute
-- `arcodeapp-wg-manager-probe` — runs `wg-pool-manager.py probe` every 10 minutes
+1. copies `lane-broker.py` and `lane-keeper.py` to
+   `%USERPROFILE%\.local\share\opencode\`
+2. writes `lanes.json` with the home lane bound to the Wi-Fi adapter's IP
+3. adds hidden Startup launchers (`pythonw.exe`, no window) for both scripts
+4. starts them now
+5. POSTs to `http://127.0.0.1:54882/_arcodeapp/egress/config`:
+   `mode=proxy-pool`, `activeMethod=proxy-pool`,
+   `proxies=[{url:"http://127.0.0.1:25888", enabled:true}]`,
+   `autoHarvestFreeProxies=false`, `failoverOrder=["proxy-pool"]`
 
-and drops two hidden Startup launchers for `wg-stall-watch.py` and
-`auto-resume-uncap.py`.
+No admin, no scheduled tasks, no registry, no VPN touched.
 
-### Verify it is alive
+## Config - `~/.local/share/opencode/lanes.json`
 
-```powershell
-Get-ScheduledTask arcodeapp-wg-manager-health, arcodeapp-wg-manager-probe |
-  Select-Object TaskName, State
-
-Get-Content "$env:USERPROFILE\.local\share\opencode\log\wg-pool-manager.log" -Tail 10
-Get-Content "$env:USERPROFILE\.local\share\opencode\log\wg-stall-watch.log" -Tail 5
-Get-Content "$env:USERPROFILE\.local\share\opencode\log\auto-resume-uncap.log" -Tail 5
+```json
+{
+ "listen": {"proxy_port": 25888, "control_port": 25889},
+ "lanes": [
+   {"id": "home", "kind": "bind", "bind_ip": "192.168.100.3", "priority": 10, "enabled": true}
+ ]
+}
 ```
 
-Manual commands:
+Add lanes (lower number = tried first):
 
-```powershell
-python "$env:USERPROFILE\.local\share\opencode\wg-pool-manager.py" health
-python "$env:USERPROFILE\.local\share\opencode\wg-pool-manager.py" probe
-python "$env:USERPROFILE\.local\share\opencode\wg-pool-manager.py" restore   # back to WireGuard from Direct
-python "$env:USERPROFILE\.local\share\opencode\wg-pool-manager.py" status
+```json
+{"id": "vps", "kind": "socks5", "url": "socks5://1.2.3.4:1080", "priority": 20, "enabled": true}
+{"id": "proxy2", "kind": "http", "url": "http://1.2.3.4:3128", "priority": 30, "enabled": true}
 ```
 
-## Tuning
+`POST http://127.0.0.1:25889/reload` applies it.
 
-All knobs are constants at the top of each script (edit the copy in
-`%USERPROFILE%\.local\share\opencode\` or edit here and re-run `install.ps1`):
+## Control API
 
-**`wg-pool-manager.py`**
+```
+GET  /status
+POST /park    {"lane": "home", "seconds": 4020}
+POST /unpark  {"lane": "home"}
+POST /probe   {"lane": "home"}    # one gateway POST through that lane only
+POST /reload
+```
 
-| Constant | Default | Meaning |
-|---|---|---|
-| `STALL_GRACE_SEC` | 12 | resume sent with no request for this long counts as stalled (backup to the 2 s watcher) |
-| `STALL_MAX_AGE_SEC` | 900 | ignore older stalls when scanning the diag log |
-| `BAD_HOP_SEC` | 120 | a limit hit within this many seconds of a resume marks that exit as bad |
-| `RECYCLE_BASE_MIN` | 20 | first cooldown for a parked exit (minutes) |
-| `RECYCLE_MAX_MIN` | 180 | exponential cap for first-time parks |
-| hard floor | 24 h | exits with 2+ burns wait at least this long from the last burn |
-| `MAX_PARKED_PROBES` | 4 | parked exits health-probed per probe run (Direct mode only) |
-| `PARKED_RETEST_BASE_SEC` | 600 | backoff base for failed probes |
-| `PARKED_RETEST_MAX_SEC` | 3600 | backoff cap |
+## State and logs
 
-**`wg-stall-watch.py`**: `ROTATE_COOLDOWN` (45 s), `RESET_WAIT` (22 s),
-`SPOOF_WAIT` (9 s).
-
-The noclick toggle: set `autoRotateOnLimit` in the app's egress settings; these
-scripts assume it is on so the engine calls its own heal hook.
-
-## Troubleshooting
-
-| Symptom | Cause | Fix |
-|---|---|---|
-| `health: bridge unreachable` | app not running or bridge port changed | bridge URL is re-read from `bridge.json`; start the app |
-| Live request dies with `ECONNRESET` right after a park | active index moved, cleanup killed the tunnel in use | fixed: parking works on a fresh config and never disables the active tunnel |
-| Auto-switch fired but limit is back in seconds | landed on a burned exit / rolling cap | ledger parks it; restart on WireGuard or wait for recycle |
-| "reset at 5:57 PM" → then later "wait till 7:40" | server-side rolling cap that can follow the account, not the IP | no exit swap clears that; only time does |
-| `all WireGuard profiles failed to pass traffic` | Proton endpoint down or network blocked | manager falls back to Direct and retries every 60 s |
-| Everything stuck on Direct | `restore` was not called or restore fails | `python wg-pool-manager.py restore`, check log |
+- `~/.local/share/opencode/lane-broker-state.json` - per lane: parked_until,
+  hits, fails, last probe code, exit_ip
+- `~/.local/share/opencode/lane-keeper-state.json` - engine-log offset
+- `~/.local/share/opencode/log/lane-broker.log`
+- `~/.local/share/opencode/log/lane-keeper.log`
 
 ## Honest pros and cons
 
-**Pros**
+- **Pro:** no waiting UI. While every lane is parked the gateway sees zero
+  requests from the app, so the timer runs out untouched. When it does the
+  held request goes through and the session continues.
+- **Pro:** the user's VPN stays connected. Only the app's own traffic is
+  source-bound to the Wi-Fi IP.
+- **Con:** the home IP is still one bucket. 50-80 minutes of heavy use and it
+  needs its ~60-75 minute cooldown again. Nothing in this repo invents quota.
+- **Con:** if the ISP changes the IP on reconnect the cooldown is stale; the
+  keeper's next probe discovers that and unparks early.
+- **Con:** only the desktop build with the egress bridge is supported; the
+  plain `opencode` CLI/TUI is not.
+- **What this is not:** it does not defeat an account-level ban or create
+  paid quota. It manages which exit IP bucket each request uses, and keeps the
+  clock honest.
 
-- No clicks: limit → rotate → resume → request lands on a fresh exit in seconds.
-- In-place: no restarting the client, no clearing logins, no editing `auth.json`.
-- Self-healing pool: dead exits are parked, re-tested later, and ranked last
-  until they prove healthy again.
-- No Tor, no public proxy lists: WireGuard exits are fast and stable; Tor stays
-  in the app's failover chain only as a last resort.
-- Requests come from the official `opencode` engine, so its TLS fingerprint
-  matches without custom proxies.
+## Why not just rotate WireGuard exits
 
-**Cons and limits**
-
-- Quota is still consumed; a fresh bucket just means it is not *that* bucket.
-  Under heavy use a pool of Free exits can still run dry.
-- An account-level or rolling cap cannot be bypassed by an IP swap.
-- Proton Free = one tunnel at a time, so a true parallel multi-exit pool is not
-  possible on Free.
-- A rotating exit to dodge free-tier buckets may conflict with the provider's
-  terms and a gateway can change how it counts at any time. Use at your own
-  risk; support the project if you rely on it.
-- Windows-first, and the bridge endpoint (`/_arcodeapp/egress`) is specific to
-  the arcode desktop build.
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+That was the previous version of this repo. On 2026-12-28 every WireGuard /
+WARP / Windscribe / Proton exit we could reach answered 429 from the gateway,
+and rotating on each limit just burned the next exit's cooldown too. The
+manager no longer connects or disconnects any system VPN - it was fighting
+the user's own VPN and that was the wrong move.
