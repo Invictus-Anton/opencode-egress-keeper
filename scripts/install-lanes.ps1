@@ -86,8 +86,14 @@ foreach ($script in 'lane-broker.py', 'lane-keeper.py') {
 }
 
 # --- point the app bridge at the broker --------------------------------------
+# the bridge port is chosen per app start: read it from bridge.json
+$bridgeUrl = 'http://127.0.0.1:54882'
 try {
-    $cfgResp = Invoke-RestMethod -Uri 'http://127.0.0.1:54882/_arcodeapp/egress/config' -TimeoutSec 5 -ErrorAction Stop
+    $bj = Get-Content (Join-Path $env:APPDATA 'ai.arcode.desktop.dev\opencode\bridge.json') -Raw | ConvertFrom-Json
+    if ($bj.url) { $bridgeUrl = $bj.url }
+} catch {}
+try {
+    $cfgResp = Invoke-RestMethod -Uri ($bridgeUrl + '/_arcodeapp/egress/config') -TimeoutSec 5 -ErrorAction Stop
     if ($cfgResp.ok) {
         $proxy = [ordered]@{ id = 'home-lane-broker'; label = 'Home lane (lane-broker)'; url = 'http://127.0.0.1:25888'; enabled = $true; source = 'user' }
         $body = @{
@@ -98,21 +104,21 @@ try {
                 proxies = @($proxy)
                 activeProxyIndex = 0
                 failoverOrder = @('proxy-pool')
-                autoRotateOnLimit = $true
+                autoRotateOnLimit = $false
                 autoResumeOnRotate = $true
                 autoHarvestFreeProxies = $false
                 proactiveRotateEvery = 0
                 rotateIdentity = $false
-                maxRotationsPerHour = 6
+                maxRotationsPerHour = 0
             }
         } | ConvertTo-Json -Depth 6
-        $r = Invoke-RestMethod -Uri 'http://127.0.0.1:54882/_arcodeapp/egress/config' -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 10
+        $r = Invoke-RestMethod -Uri ($bridgeUrl + '/_arcodeapp/egress/config') -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 10
         Write-Host "bridge: mode=$($r.config.mode) activeMethod=$($r.config.activeMethod) proxies=$(@($r.config.proxies).Count)"
     } else {
         Write-Host 'bridge answered but not ok - is Anton Code running?'
     }
 } catch {
-    Write-Host "could not reach bridge on 127.0.0.1:54882: $($_.Exception.Message)"
+    Write-Host "could not reach bridge on $bridgeUrl : $($_.Exception.Message)"
     Write-Host 'Start Anton Code, then POST the config again (see README).'
 }
 

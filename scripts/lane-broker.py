@@ -346,24 +346,44 @@ def handle_client(conn):
                     out.sendall(leftover)
                 pump(conn, out)
                 return
-            # connect upstream through the lane
-            try:
-                out = open_via_lane(lane, host, port, timeout=12)
-            except Exception as e:
+            # connect upstream through the first lane that actually opens a
+            # socket; a lane whose bind is blocked (e.g. Wi-Fi bind while
+            # TunnelBear's filter is up) is skipped instead of failing the request
+            used = None
+            now_t = time.time()
+            for cand in sorted(enabled_lanes(), key=lambda l: l.get('priority', 100)):
+                if lane_parked_left(cand['id'], now_t) > 0:
+                    continue
+                try:
+                    out = open_via_lane(cand, host, port, timeout=10)
+                    used = cand['id']
+                    break
+                except Exception as e:
+                    with LOCK:
+                        rt = lane_rt(cand['id'])
+                        rt['fails'] = int(rt.get('fails') or 0) + 1
+                        rt['last_err'] = str(e)[:160]
+                        rt['last_fail_at'] = time.time()
+            if used is None:
+                # every lane refused at socket level -> default route so the
+                # gateway answers normally instead of a dead chat
+                try:
+                    out = _tcp_to(host, port, timeout=12)
+                except Exception:
+                    return
                 with LOCK:
-                    rt = lane_rt(lane['id'])
-                    rt['fails'] = int(rt.get('fails') or 0) + 1
-                    rt['last_err'] = str(e)[:160]
-                    rt['last_fail_at'] = time.time()
-                return
-            with LOCK:
-                rt = lane_rt(lane['id'])
-                rt['hits'] = int(rt.get('hits') or 0) + 1
-                rt['last_used'] = time.time()
-                rt['last_ok_at'] = time.time()
-                RUNTIME['_last_used'] = lane['id']
-                RUNTIME['_last_route'] = lane['id']
-                RUNTIME['_last_route_at'] = time.time()
+                    RUNTIME['_fallbacks'] = int(RUNTIME.get('_fallbacks') or 0) + 1
+                    RUNTIME['_last_route'] = 'fallback'
+                    RUNTIME['_last_route_at'] = time.time()
+            else:
+                with LOCK:
+                    rt = lane_rt(used)
+                    rt['hits'] = int(rt.get('hits') or 0) + 1
+                    rt['last_used'] = time.time()
+                    rt['last_ok_at'] = time.time()
+                    RUNTIME['_last_used'] = used
+                    RUNTIME['_last_route'] = used
+                    RUNTIME['_last_route_at'] = time.time()
             if leftover:
                 out.sendall(leftover)
             pump(conn, out)
@@ -406,21 +426,36 @@ def handle_client(conn):
             out.sendall(upstream)
             pump(conn, out)
             return
-        try:
-            out = open_via_lane(lane, host, port, timeout=12)
-        except Exception as e:
+        out = None
+        for cand in sorted(enabled_lanes(), key=lambda l: l.get('priority', 100)):
+            if lane_parked_left(cand['id']) > 0:
+                continue
+            try:
+                out = open_via_lane(cand, host, port, timeout=10)
+            except Exception as e:
+                with LOCK:
+                    rt = lane_rt(cand['id'])
+                    rt['fails'] = int(rt.get('fails') or 0) + 1
+                    rt['last_err'] = str(e)[:160]
+                continue
             with LOCK:
-                rt = lane_rt(lane['id'])
-                rt['fails'] = int(rt.get('fails') or 0) + 1
-                rt['last_err'] = str(e)[:160]
-            conn.sendall(b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
-            return
-        with LOCK:
-            rt = lane_rt(lane['id'])
-            rt['hits'] = int(rt.get('hits') or 0) + 1
-            rt['last_used'] = time.time()
-            rt['last_ok_at'] = time.time()
-            RUNTIME['_last_used'] = lane['id']
+                rt = lane_rt(cand['id'])
+                rt['hits'] = int(rt.get('hits') or 0) + 1
+                rt['last_used'] = time.time()
+                rt['last_ok_at'] = time.time()
+                RUNTIME['_last_used'] = cand['id']
+                RUNTIME['_last_route'] = cand['id']
+                RUNTIME['_last_route_at'] = time.time()
+            break
+        if out is None:
+            try:
+                out = _tcp_to(host, port, timeout=12)
+            except Exception:
+                conn.sendall(b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+                return
+            with LOCK:
+                RUNTIME['_last_route'] = 'fallback'
+                RUNTIME['_last_route_at'] = time.time()
         out.sendall(upstream)
         pump(conn, out)
     except Exception:
