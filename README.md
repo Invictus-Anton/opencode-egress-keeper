@@ -262,3 +262,9 @@ WARP / Windscribe / Proton exit we could reach answered 429 from the gateway,
 and rotating on each limit just burned the next exit's cooldown too. The
 manager no longer connects or disconnects any system VPN - it was fighting
 the user's own VPN and that was the wrong move.
+
+## Anton Relay (no-VPN failover for Anton Code)
+- `scripts/anton-relay.py` (live: `~/.local/share/opencode/anton-relay.py`, auto-start via Startup `arcodeapp-anton-relay.vbs`) listens on `127.0.0.1:25900` and speaks OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/health`).
+- Provider order from `relay-providers.json`: `opencode` (through the lane broker, parks a limited lane and retries the same request on the next lane) then `pollinations` (`https://text.pollinations.ai/openai`, keyless, model alias `openai`, 1 req/45 s per IP) so a 429 never reaches the app. Add any OpenAI-compatible provider with `base_url` + `api_key` (Groq, Cerebras, Google AI Studio, OpenRouter, ...) to that list — it becomes the next fallback with no VPN involved.
+- `scripts/add-relay-provider.py` injects an `anton` provider (baseURL `http://127.0.0.1:25900/v1`, model ids `deepseek-v4.1-flash-free` etc.) into `~/.config/opencode/opencode.json` under `providers` (backup `.bak-20261231-relay`).
+- Notes: 2026-12-31 the only working exit was TunnelBear and its IP was already 429; relay returned 200 via Pollinations fallback for DeepSeek V4.1 Flash requests.
